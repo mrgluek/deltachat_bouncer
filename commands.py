@@ -840,7 +840,7 @@ def invite_command(bot, accid, event, skip_cooldown: bool = False):
 @config.dc_cli.on(events.NewMessage(command="/newgroup"))
 def newgroup_command(bot, accid, event):
     """Create a new group with the bot in it and reply with its join link.
-    Skipped by the command parser in chats where Ntfy Bot is a member (see bot.py)."""
+    Plain /newgroup is always handled here, also where Ntfy Bot is a member."""
     msg = event.msg
     group_name = (event.payload or "").strip()
     if not group_name:

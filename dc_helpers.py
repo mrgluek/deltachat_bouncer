@@ -527,30 +527,6 @@ def is_bot_address(address: str, bot_addrs) -> bool:
     return any(a == addr or ("@" not in a and a == local_part) for a in bot_addrs)
 
 
-is_ntfy_bot_address = is_bot_address
-
-
-def chat_has_ntfy_bot(bot, accid, chat_id, ntfy_addrs) -> bool:
-    """True if a member of chat_id is Ntfy Bot (matched by address, see config.NTFY_BOT_ADDRS).
-    Matching by address and not by display name: anyone can call themselves "Ntfy Bot"."""
-    if not ntfy_addrs:
-        return False
-    try:
-        contacts = bot.rpc.get_chat_contacts(accid, chat_id)
-    except Exception:
-        return False
-    for contact_id in contacts:
-        if contact_id == 1:  # ourselves
-            continue
-        try:
-            contact = bot.rpc.get_contact(accid, contact_id)
-        except Exception:
-            continue
-        if is_ntfy_bot_address(getattr(contact, "address", ""), ntfy_addrs):
-            return True
-    return False
-
-
 def get_user_chat_count(bot, accid, contact_id):
     monitored_chats = database.get_all_monitored_chats()
     count = 0
