@@ -1836,6 +1836,48 @@ def _prune_channel_posts(conn, chat_id, keep_count):
     return removed
 
 
+_NOT_MIRRORED_GROUP_CHATS = ("SELECT chat_id FROM catalog_channels "
+                             "WHERE is_group = 1 AND COALESCE(web_enabled, 1) = 0")
+
+
+def purge_unmirrored_group_posts(batch_size: int = 500, pause: float = 0.05) -> dict[str, int]:
+    """Delete the stored posts of every group catalog channel whose web mirroring is off, with their media
+    files. RSS items and ActivityPub outbox items are rendered from these rows, so they go with them.
+    Same removal as _prune_channel_posts: rows first, then a file only when no surviving post still
+    references it. Batches of `batch_size` posts, one transaction each, on the one writer connection;
+    each batch is 1 select, 1 delete and 1 check of the batch's file paths. Safe to repeat and to
+    interrupt: whatever is left is found again. Returns {"channels", "posts", "files"} removed/touched."""
+    import channel_media
+    done = {"channels": 0, "posts": 0, "files": 0}
+    with _writer_transaction() as conn:
+        done["channels"] = conn.execute(
+            "SELECT COUNT(DISTINCT chat_id) FROM catalog_channel_posts WHERE chat_id IN ("
+            + _NOT_MIRRORED_GROUP_CHATS + ")").fetchone()[0]
+    while done["channels"]:
+        with _writer_transaction() as conn:
+            rows = conn.execute(
+                "SELECT id, media_path FROM catalog_channel_posts WHERE chat_id IN ("
+                + _NOT_MIRRORED_GROUP_CHATS + ") LIMIT ?", (batch_size,)).fetchall()
+            if not rows:
+                break
+            conn.execute("DELETE FROM catalog_channel_posts WHERE id IN (%s)" % ",".join("?" * len(rows)),
+                         [r[0] for r in rows])
+            paths = sorted({r[1] for r in rows if r[1]})
+            kept = set()
+            if paths:
+                kept = {r[0] for r in conn.execute(
+                    "SELECT DISTINCT media_path FROM catalog_channel_posts WHERE media_path IN (%s)"
+                    % ",".join("?" * len(paths)), paths)}
+            for path in paths:
+                if path not in kept:
+                    channel_media.delete_file(path)
+                    done["files"] += 1
+            done["posts"] += len(rows)
+        if pause:
+            time.sleep(pause)
+    return done
+
+
 def update_catalog_chat_description(catalog_id: int, description: str):
     with _writer_transaction() as conn:
         cursor = conn.cursor()
