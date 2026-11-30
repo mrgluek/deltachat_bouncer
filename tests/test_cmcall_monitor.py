@@ -307,9 +307,10 @@ class TestCommands(MonitorTestBase):
                 patch("cmping_commands.dc_helpers._get_bot_domains", return_value=domains), \
                 patch("cmping_commands.relaygeo.flag", side_effect=lambda d: flags.get(d, "")), \
                 patch("cmping_commands.relaygeo.country", side_effect=lambda d: {"🇷🇺": "RU", "🇩🇪": "DE"}.get(flags.get(d), "")), \
-                patch("cmping_commands.relaygeo.whitelisted", side_effect=lambda d: d in listed), \
+                patch("cmping_commands.relaygeo.whitelisted_many", side_effect=lambda ds: {d for d in ds if d in listed}), \
                 patch("cmping_commands.database.get_all_cmping_monitors", return_value=[]), \
-                patch("cmping_commands.database.get_average_ping_for_server", side_effect=lambda d, limit: averages[d]):
+                patch("cmping_commands.database.get_average_pings_for_servers",
+                      side_effect=lambda ds, limit=100: {d: averages[d] for d in ds if averages.get(d, (None, 0))[0] is not None}):
             cmping_commands.cmpinglist_command(self.bot, 1, MagicMock(payload=payload))
         return send.call_args[0][3]
 

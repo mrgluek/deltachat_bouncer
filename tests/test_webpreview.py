@@ -752,32 +752,46 @@ class TestWebPreview(unittest.TestCase):
         self.assertTrue(channels.sync_channel_profile(bot, 1, 9102))
         self.assertFalse(os.path.exists(cache))
 
-    def test_handle_dc_info_message_channel_text_fallback_removal(self):
-        token = database.add_catalog_channel(
-            chat_id=9002,
-            name="Tech Channel",
-            description="Tech discussions",
-            member_count=50,
-            invite_link="https://i.delta.chat/#tech"
-        )
-        self.assertIsNotNone(database.get_catalog_channel_by_chat_id(9002))
-
-        mock_bot = MagicMock()
+    def _removal_event(self, chat_id, text, contact_id, smt="MEMBER_REMOVED_FROM_GROUP"):
+        from deltachat2 import SystemMessageType
         mock_event = MagicMock()
         mock_msg = MagicMock()
-        mock_msg.chat_id = 9002
-        mock_msg.system_message_type = None
-        mock_msg.info_contact_id = None
-        mock_msg.text = "You were removed by the channel owner."
+        mock_msg.chat_id = chat_id
+        mock_msg.system_message_type = getattr(SystemMessageType, smt) if smt else None
+        mock_msg.info_contact_id = contact_id
+        mock_msg.infoContactId = None
+        mock_msg.text = text
         mock_event.msg = mock_msg
+        return mock_event
 
-        handlers.handle_dc_info_message(mock_bot, 1, mock_event)
+    def test_info_text_alone_never_removes_a_channel(self):
+        """A member's display name can read 'you left': the text is never evidence (audit #4)."""
+        database.add_catalog_channel(chat_id=9002, name="Tech Channel", description="d", member_count=50,
+                                     invite_link="https://i.delta.chat/#tech")
+        mock_bot = MagicMock()
+        # no system message type at all, text that looks like a removal
+        handlers.handle_dc_info_message(mock_bot, 1, self._removal_event(9002, "You were removed by the owner.", None, smt=None))
+        self.assertIsNotNone(database.get_catalog_channel_by_chat_id(9002))
+        # a real member-removed event about ANOTHER contact whose name is "you left"
+        mock_bot.rpc.get_chat_contacts.return_value = [1, 20, 30]
+        handlers.handle_dc_info_message(mock_bot, 1, self._removal_event(9002, "you left removed by Admin.", 30))
+        self.assertIsNotNone(database.get_catalog_channel_by_chat_id(9002))
 
-        # Verify channel was soft-removed
-        self.assertIsNone(database.get_catalog_channel_by_chat_id(9002))
-        ch_del = database.get_catalog_channel_by_chat_id(9002, include_deleted=True)
-        self.assertIsNotNone(ch_del)
-        self.assertEqual(ch_del["is_deleted"], 1)
+    def test_self_removal_by_contact_id_or_membership(self):
+        database.add_catalog_channel(chat_id=9004, name="A", description="d", member_count=5,
+                                     invite_link="https://i.delta.chat/#a")
+        database.add_catalog_channel(chat_id=9005, name="B", description="d", member_count=5,
+                                     invite_link="https://i.delta.chat/#b")
+        mock_bot = MagicMock()
+        handlers.handle_dc_info_message(mock_bot, 1, self._removal_event(9004, "removed", 1))
+        self.assertIsNone(database.get_catalog_channel_by_chat_id(9004))
+        # no contact id: a membership check decides
+        mock_bot.rpc.get_chat_contacts.return_value = [1, 20]
+        handlers.handle_dc_info_message(mock_bot, 1, self._removal_event(9005, "x", None))
+        self.assertIsNotNone(database.get_catalog_channel_by_chat_id(9005))
+        mock_bot.rpc.get_chat_contacts.return_value = [20]
+        handlers.handle_dc_info_message(mock_bot, 1, self._removal_event(9005, "x", None))
+        self.assertIsNone(database.get_catalog_channel_by_chat_id(9005))
 
     def test_handle_dc_info_message_channel_other_member_removed(self):
         token = database.add_catalog_channel(

@@ -427,7 +427,7 @@ class TestIpCommand(unittest.TestCase):
             iplookup.ip_command(self.bot, 1, self._event(quote={"message_id": 55}))
         self.bot.rpc.get_message.assert_called_with(1, 55)
         args = th.call_args.kwargs["args"]
-        self.assertEqual(args[4:], ("ip", ipaddress.ip_address("84.65.49.143")))
+        self.assertEqual(args[4:6], ("ip", ipaddress.ip_address("84.65.49.143")))
 
     def test_reply_without_target(self):
         self.bot.rpc.get_message.return_value = MagicMock(text="hello")
@@ -438,17 +438,17 @@ class TestIpCommand(unittest.TestCase):
     def test_argument_wins_over_reply(self):
         with patch.object(dc_helpers, "_react"), patch.object(iplookup.threading, "Thread") as th:
             iplookup.ip_command(self.bot, 1, self._event("AS24940", quote={"message_id": 55}))
-        self.assertEqual(th.call_args.kwargs["args"][4:], ("asn", 24940))
+        self.assertEqual(th.call_args.kwargs["args"][4:6], ("asn", 24940))
         self.bot.rpc.get_message.assert_not_called()
 
     def test_domain_argument_and_link_in_reply(self):
         with patch.object(dc_helpers, "_react"), patch.object(iplookup.threading, "Thread") as th:
             iplookup.ip_command(self.bot, 1, self._event("https://chatmail.uk/"))
-        self.assertEqual(th.call_args.kwargs["args"][4:], ("host", "chatmail.uk"))
+        self.assertEqual(th.call_args.kwargs["args"][4:6], ("host", "chatmail.uk"))
         self.bot.rpc.get_message.return_value = MagicMock(text="try https://delta.chat/en/ please")
         with patch.object(dc_helpers, "_react"), patch.object(iplookup.threading, "Thread") as th:
             iplookup.ip_command(self.bot, 1, self._event(quote={"message_id": 55}))
-        self.assertEqual(th.call_args.kwargs["args"][4:], ("host", "delta.chat"))
+        self.assertEqual(th.call_args.kwargs["args"][4:6], ("host", "delta.chat"))
 
     def test_cached_answer_skips_queue(self):
         state._ip_lookup_cache["asn:5378"] = (time.time(), "cached report")

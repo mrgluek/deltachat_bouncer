@@ -272,6 +272,100 @@ class TestChatSubmissions(CatalogReviewTestBase):
         self.assertEqual(database.get_catalog_chat_by_chat_id(CHAT)["is_private"], 0)
 
 
+class TestGroupMirroring(CatalogReviewTestBase):
+    """Audit #11: a group is mirrored to the web only when the bot admin turns it on."""
+    URL = "https://i.delta.chat/#ABC&x=grp&g=Team"
+    CHAT_ID = 888
+
+    def _submit_group(self, owner_contact=USER, kind="askVerifyGroup"):
+        rpc = self.bot.rpc
+        rpc.secure_join.return_value = self.CHAT_ID
+        rpc.get_basic_chat_info.return_value = {"name": "Team", "chat_type": "Group"}
+        rpc.get_full_chat_by_id.return_value = {"self_in_group": True}
+        rpc.get_chat_description.return_value = ""
+        rpc.get_message_ids.return_value = [11, 12]
+        rpc.get_message.side_effect = lambda accid, mid: SimpleNamespace(
+            id=mid, text=f"private words {mid}", from_id=33, is_info=False, timestamp=1700000000)
+        qr = {"kind": kind, "name": "Team", "contact_id": owner_contact}
+        catalog_review.submit_channel(self.bot, 1, _msg("/dchanneladd", chat_id=9), self.URL, qr, "Team")
+        return database.get_catalog_channel_by_chat_id(self.CHAT_ID)
+
+    def test_group_submission_is_pending_and_not_mirrored_even_for_an_old_submitter_who_made_the_link(self):
+        _known_for(USER, 400)
+        ch = self._submit_group()
+        self.assertEqual(ch["is_group"], 1)
+        self.assertEqual(ch["web_enabled"], 0)
+        self.assertEqual(ch["status"], "pending")  # never auto-approved
+        self.assertIsNone(database.get_web_channel_by_token(ch["token"]))  # no review preview either
+        self.assertEqual(database.get_channel_posts(self.CHAT_ID, limit=10), [])  # nothing was read from it
+        self.assertIn("stay OFF", self.admin_msgs[-1])
+        self.assertNotIn("Review preview", self.admin_msgs[-1])
+        self.assertNotIn("Web preview", self.texts(9)[-1])
+
+    def test_messages_of_a_group_with_mirroring_off_are_not_stored(self):
+        _known_for(USER, 400)
+        ch = self._submit_group()
+        msg = SimpleNamespace(id=21, text="hello", from_id=33, is_info=False, timestamp=1700000001, chat_id=self.CHAT_ID)
+        channels._ingest_channel_post(self.bot, 1, msg, ch, ch["token"])
+        self.assertEqual(database.get_channel_posts(self.CHAT_ID, limit=10), [])
+
+    def test_turning_it_on_tells_the_members_in_the_group_and_copies_only_new_messages(self):
+        _known_for(USER, 400)
+        ch = self._submit_group()
+        with patch("dc_helpers._is_dc_admin", return_value=True):
+            handlers.handle_all_messages(self.bot, 1, SimpleNamespace(
+                msg=_msg(f"/dchannelweb{ch['id']}on", chat_id=7, from_id=1)))
+        notice = self.texts(self.CHAT_ID)
+        self.assertEqual(len(notice), 1)
+        self.assertIn("now mirrored on the web", notice[0])
+        self.assertIn(ch["token"], notice[0])
+        self.assertIn(f"/dchannelweb{ch['id']}off", notice[0])
+        ch = database.get_catalog_channel_by_chat_id(self.CHAT_ID)
+        self.assertEqual(ch["web_enabled"], 1)
+        self.assertIsNotNone(database.get_web_channel_by_token(ch["token"]))
+        self.assertEqual(database.get_channel_posts(self.CHAT_ID, limit=10), [])  # no history
+        msg = SimpleNamespace(id=22, text="after the notice", from_id=33, is_info=False, timestamp=1700000002, chat_id=self.CHAT_ID)
+        channels._ingest_channel_post(self.bot, 1, msg, ch, ch["token"])
+        self.assertEqual(len(database.get_channel_posts(self.CHAT_ID, limit=10)), 1)
+        # turning it on again tells nobody twice
+        self.sent.clear()
+        catalog_review.set_web(self.bot, 1, ch["id"], True)
+        self.assertEqual(self.texts(self.CHAT_ID), [])
+
+    def test_broadcast_channel_by_its_owner_keeps_the_old_behaviour(self):
+        _known_for(USER, 40)
+        rpc = self.bot.rpc
+        rpc.secure_join.return_value = 777
+        rpc.get_basic_chat_info.return_value = {"name": "Chan", "chat_type": "InBroadcast"}
+        rpc.get_full_chat_by_id.return_value = {"self_in_group": True}
+        rpc.get_chat_description.return_value = ""
+        rpc.get_message_ids.return_value = []
+        qr = {"kind": "askJoinBroadcast", "name": "Chan", "contact_id": USER}
+        catalog_review.submit_channel(self.bot, 1, _msg(chat_id=9), "https://i.delta.chat/#B", qr, "Chan")
+        ch = database.get_catalog_channel_by_chat_id(777)
+        self.assertEqual((ch["is_group"], ch["web_enabled"], ch["status"]), (0, 1, "approved"))
+
+    def test_existing_mirrored_groups_keep_mirroring_and_are_reported_once(self):
+        user_group = database.add_catalog_channel(601, "User group", "", 0, "https://l/1", is_public=1)
+        admin_group = database.add_catalog_channel(602, "Admin group", "", 0, "https://l/2", is_public=1)
+        broadcast = database.add_catalog_channel(603, "Broadcast", "", 0, "https://l/3", is_public=1)
+        with database._writer_transaction() as conn:
+            conn.execute("UPDATE catalog_channels SET submitted_by = ? WHERE chat_id = 601", (USER,))
+        types = {601: "Group", 602: "Group", 603: "InBroadcast"}
+        self.bot.rpc.get_basic_chat_info.side_effect = lambda accid, chat_id: {"chat_type": types[chat_id], "name": "x"}
+        with patch("channels.time.sleep"):
+            channels.mark_existing_mirrored_groups(self.bot, 1)
+            channels.mark_existing_mirrored_groups(self.bot, 1)  # the second start does nothing
+        rows = {r["chat_id"]: r for r in database.get_all_catalog_channels()}
+        self.assertEqual([rows[c]["is_group"] for c in (601, 602, 603)], [1, 1, 0])
+        self.assertEqual([rows[c]["web_enabled"] for c in (601, 602, 603)], [1, 1, 1])  # nothing switched off or on
+        self.assertEqual(len(self.texts(601)), 1)   # the members of the member-submitted group were told
+        self.assertEqual(self.texts(602), [])       # the admin added this one themself
+        self.assertEqual(len(self.admin_msgs), 1)
+        self.assertIn("/dchannelweb", self.admin_msgs[0])
+        self.assertEqual(database.get_config("group_mirror_audit_done"), "1")
+
+
 class TestChannelSubmissions(CatalogReviewTestBase):
     URL = "https://i.delta.chat/#ABC&x=chan"
     CHAN = 777
