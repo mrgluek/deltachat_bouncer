@@ -467,6 +467,10 @@ def init_db():
             cursor.execute("ALTER TABLE ap_followers ADD COLUMN failed_deliveries INTEGER DEFAULT 0")
         except sqlite3.OperationalError:
             pass
+        try:  # when the current run of failed deliveries began (NULL: no run)
+            cursor.execute("ALTER TABLE ap_followers ADD COLUMN first_failed_at REAL")
+        except sqlite3.OperationalError:
+            pass
 
         # Pending join requests table
         cursor.execute('''
@@ -2558,28 +2562,39 @@ def has_ap_follower(actor_token: str, follower_actor_id: str) -> bool:
                             (actor_token, follower_actor_id)).fetchone() is not None
 
 
-def record_ap_delivery_results(ok_inboxes, failed_inboxes, max_failures: int) -> int:
-    """After a post was delivered: reset the failure count of the inboxes that took it, add one to those
-    that did not, and delete the followers of an inbox that failed max_failures times in a row.
-    One transaction. Returns the number of followers deleted."""
+def record_ap_delivery_results(ok_inboxes, failed_inboxes, max_failures: int,
+                               min_failing_seconds: float = 0, now: float | None = None) -> int:
+    """After a post was delivered: a success clears the failure count and the time of the first failure
+    of the inboxes that took it; a failure adds one and, for the first failure of a run, stores its time.
+    The followers of an inbox are deleted only when it failed `max_failures` times in a row AND the run
+    has lasted more than `min_failing_seconds` (a week by default in the bot), so a short outage of the
+    other side never costs followers. The counter is per inbox, not per channel: channels whose
+    followers share an inbox share it, which is right, as the inbox is what is down; the time window
+    keeps one busy afternoon from adding up across channels. One transaction, no per-follower query.
+    Returns the number of followers deleted."""
     if not ok_inboxes and not failed_inboxes:
         return 0
+    now = time.time() if now is None else now
     with _writer_transaction() as conn:
         cursor = conn.cursor()
-        for chunk_start in range(0, len(ok_inboxes), 400):
-            chunk = ok_inboxes[chunk_start:chunk_start + 400]
+        for i in range(0, len(ok_inboxes), 400):
+            chunk = ok_inboxes[i:i + 400]
             marks = ",".join("?" * len(chunk))
-            cursor.execute(f"UPDATE ap_followers SET failed_deliveries = 0 WHERE failed_deliveries > 0 AND "
+            cursor.execute(f"UPDATE ap_followers SET failed_deliveries = 0, first_failed_at = NULL WHERE "
+                           f"(failed_deliveries > 0 OR first_failed_at IS NOT NULL) AND "
                            f"COALESCE(follower_shared_inbox, follower_inbox) IN ({marks})", chunk)
         dropped = 0
-        for chunk_start in range(0, len(failed_inboxes), 400):
-            chunk = failed_inboxes[chunk_start:chunk_start + 400]
+        for i in range(0, len(failed_inboxes), 400):
+            chunk = failed_inboxes[i:i + 400]
             marks = ",".join("?" * len(chunk))
-            cursor.execute(f"UPDATE ap_followers SET failed_deliveries = COALESCE(failed_deliveries, 0) + 1 WHERE "
-                           f"COALESCE(follower_shared_inbox, follower_inbox) IN ({marks})", chunk)
+            cursor.execute(f"UPDATE ap_followers SET failed_deliveries = COALESCE(failed_deliveries, 0) + 1, "
+                           f"first_failed_at = COALESCE(first_failed_at, ?) WHERE "
+                           f"COALESCE(follower_shared_inbox, follower_inbox) IN ({marks})", (now, *chunk))
             if max_failures > 0:
                 cursor.execute(f"DELETE FROM ap_followers WHERE COALESCE(failed_deliveries, 0) >= ? AND "
-                               f"COALESCE(follower_shared_inbox, follower_inbox) IN ({marks})", (max_failures, *chunk))
+                               f"first_failed_at IS NOT NULL AND first_failed_at <= ? AND "
+                               f"COALESCE(follower_shared_inbox, follower_inbox) IN ({marks})",
+                               (max_failures, now - min_failing_seconds, *chunk))
                 dropped += cursor.rowcount
         return dropped
 

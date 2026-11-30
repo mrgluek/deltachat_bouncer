@@ -89,6 +89,20 @@ def _cache_put(cache, key, rpc, value):
         cache[key] = (now, rpc, value)
 
 
+_fallback_warned: set = set()
+
+
+def _warn_fallback_once(method, error):
+    """The first fallback per process and method is logged at WARNING: a core that always falls back to
+    one call per item would otherwise only show in the load."""
+    if method in _fallback_warned:
+        logger.debug(f"{method} unavailable, reading one by one: {error}")
+        return
+    _fallback_warned.add(method)
+    logger.warning(f"{method} failed ({error}); reading one by one from now on when it fails "
+                   f"(this is logged once per process)")
+
+
 def get_contacts_map(bot, accid, ids) -> dict:
     """{contact_id: contact} in one get_contacts_by_ids call; ids it did not return are read one by one."""
     ids = list(dict.fromkeys(ids))
@@ -105,7 +119,9 @@ def get_contacts_map(bot, accid, ids) -> dict:
                 except (TypeError, ValueError):
                     continue
     except Exception as e:
-        logger.debug(f"get_contacts_by_ids unavailable, reading contacts one by one: {e}")
+        _warn_fallback_once("get_contacts_by_ids", e)
+    if not out:
+        _warn_fallback_once("get_contacts_by_ids", "no usable result")
     for cid in ids:
         if cid not in out:
             try:
@@ -131,7 +147,9 @@ def get_messages_map(bot, accid, ids) -> dict:
                 except (TypeError, ValueError):
                     continue
     except Exception as e:
-        logger.debug(f"get_messages unavailable, reading messages one by one: {e}")
+        _warn_fallback_once("get_messages", e)
+    if not out:
+        _warn_fallback_once("get_messages", "no usable result")
     for mid in ids:
         if mid not in out:
             try:

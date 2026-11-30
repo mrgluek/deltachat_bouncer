@@ -162,6 +162,7 @@ def _get_chat_autokick_overview(bot, accid, chat_id: int, days: int) -> dict:
         "kick_candidates": [],
         "ignored_count": 0,
         "away_count": 0,
+        "warnings": {},
     }
     if days <= 0:
         return empty_result
@@ -301,6 +302,7 @@ def _get_chat_autokick_overview(bot, accid, chat_id: int, days: int) -> dict:
         "kick_candidates": kick_candidates,
         "ignored_count": ignored_count,
         "away_count": away_count,
+        "warnings": warnings,
     }
 
 
@@ -338,8 +340,10 @@ def _perform_autokick_warnings_for_chat(bot, accid, chat_id: int, days: int, for
     except Exception:
         pass
 
+    known_warnings = overview.get("warnings")  # read once with the overview, not one query per candidate
     for c in warn_candidates:
-        existing_warning = database.get_autokick_warning(chat_id, c["id"])
+        existing_warning = (known_warnings.get(c["id"]) if known_warnings is not None
+                            else database.get_autokick_warning(chat_id, c["id"]))
         if existing_warning is None:
             try:
                 private_chat_id = bot.rpc.create_chat_by_contact_id(accid, c["id"])

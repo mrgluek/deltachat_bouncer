@@ -232,17 +232,19 @@ def _backfill_existing_catalog_channels(bot, accid):
 
 
 def mark_existing_mirrored_groups(bot, accid):
-    """Once, on the first start of 2.58.0 or later: find the groups among the channels that are mirrored
-    to the web. They KEEP their mirroring (nothing is switched off or on silently); they are marked
-    as groups, the members of each group the bot admin did not add themself are told in the group
-    that it is mirrored, and the admin gets the list with the command to stop each one.
+    """Once, on the first start of 2.58.0 or later: find the groups among ALL catalog channels (also those
+    whose mirroring is off) and mark them is_group, so that nothing more is read from a group that is not
+    mirrored and the notice is posted if the admin turns it on later. Groups that are MIRRORED now KEEP
+    their mirroring (nothing is switched off or on silently): the members of each one the bot admin did
+    not add themself are told in the group, and the admin gets the list with the command to stop each.
+    Posts already stored for groups whose mirroring is off are kept (not shown anywhere, not added to).
+    Rows already marked (by an earlier pass) are skipped, so nobody is told twice.
     Retried on the next start while any chat cannot be read."""
-    if database.get_config("group_mirror_audit_done") == "1":
+    if database.get_config("group_mirror_audit_done_v2") == "1":
         return
     try:
         time.sleep(5)
-        rows = [ch for ch in database.get_all_catalog_channels()
-                if ch.get("web_enabled") in (None, 1) and not ch.get("is_group")]
+        rows = [ch for ch in database.get_all_catalog_channels() if not ch.get("is_group")]
         complete = True
         listed = []
         for ch in rows:
@@ -255,6 +257,8 @@ def mark_existing_mirrored_groups(bot, accid):
             if str(_chat_field(info, "chat_type")) != "Group":
                 continue
             database.set_catalog_channel_is_group(ch["chat_id"], True)
+            if ch.get("web_enabled") not in (None, 1):
+                continue  # not mirrored: nothing to announce
             by_user = bool(ch.get("submitted_by"))
             if by_user:
                 catalog_review.announce_group_mirroring(bot, accid, ch)
@@ -268,7 +272,7 @@ def mark_existing_mirrored_groups(bot, accid):
                 "Their mirroring stays as it was; from now on a group is mirrored only when you turn it on.\n\n"
                 + "\n".join(listed))
         if complete:
-            database.set_config("group_mirror_audit_done", "1")
+            database.set_config("group_mirror_audit_done_v2", "1")
     except Exception as e:
         config.logger.warning(f"Error in mark_existing_mirrored_groups: {e}")
 

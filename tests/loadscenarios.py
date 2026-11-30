@@ -54,6 +54,18 @@ def away_message(messages=50):
             for i in range(messages):
                 handlers.handle_all_messages(bot, lk.ACCID, lk.event_for(BIG, members[i % 50], "hello"))
         out["2 members away, per message"] = (m, messages)
+        # two people away who are not in this chat: the cached member ids rule them out, no RPC at all
+        database.remove_away_status(members[100])
+        database.remove_away_status(members[101])
+        outsiders = [c for c in core.contacts if c > 9 and c not in core.chats[BIG]["members"]][:2]
+        for cid in outsiders:
+            database.set_away_status(cid, "away")
+        for i in range(2):  # warm the member id cache
+            handlers.handle_all_messages(bot, lk.ACCID, lk.event_for(BIG, members[i], "hello"))
+        with lk.Measure(core) as m:
+            for i in range(messages):
+                handlers.handle_all_messages(bot, lk.ACCID, lk.event_for(BIG, members[i % 50], "hello"))
+        out["2 members away elsewhere, per message"] = (m, messages)
     return out
 
 

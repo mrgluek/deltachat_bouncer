@@ -212,8 +212,8 @@ RPC_BATCH_SIZE = int(os.environ.get("RPC_BATCH_SIZE", "100"))                   
 HEAVY_COMMAND_MAX_QUEUED = int(os.environ.get("HEAVY_COMMAND_MAX_QUEUED", "4"))     # workers waiting + running per command
 
 # ActivityPub followers (audit #5): at most this many per channel, and from one host per channel
-AP_MAX_FOLLOWERS_PER_CHANNEL = int(os.environ.get("AP_MAX_FOLLOWERS_PER_CHANNEL", "1000"))
-AP_MAX_FOLLOWERS_PER_HOST = int(os.environ.get("AP_MAX_FOLLOWERS_PER_HOST", "50"))
+AP_MAX_FOLLOWERS_PER_CHANNEL = int(os.environ.get("AP_MAX_FOLLOWERS_PER_CHANNEL", "5000"))
+AP_MAX_FOLLOWERS_PER_HOST = int(os.environ.get("AP_MAX_FOLLOWERS_PER_HOST", "500"))
 # /api/v1/instance (Mastodon-compatible metadata) shows this address; empty (default) shows none
 INSTANCE_CONTACT_EMAIL = os.environ.get("INSTANCE_CONTACT_EMAIL", "").strip()
 AVATAR_MISS_CACHE_SECONDS = int(os.environ.get("AVATAR_MISS_CACHE_SECONDS", "3600"))  # a channel without picture is not asked again this long

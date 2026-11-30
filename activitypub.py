@@ -558,6 +558,11 @@ AP_DELIVERY_CONCURRENCY = int(os.environ.get("AP_DELIVERY_CONCURRENCY", "10"))
 AP_CONNECT_TIMEOUT = float(os.environ.get("AP_CONNECT_TIMEOUT", "3"))
 AP_DELIVERY_TIMEOUT = float(os.environ.get("AP_DELIVERY_TIMEOUT", "10"))
 AP_DROP_AFTER_FAILURES = int(os.environ.get("AP_DROP_AFTER_FAILURES", "10"))
+# ... and only when the failures have lasted this many days (a short outage of the other side keeps its followers)
+AP_DROP_AFTER_DAYS = float(os.environ.get("AP_DROP_AFTER_DAYS", "7"))
+# A delivery pass in which at least this share of more than one inbox failed is our own outage (DNS,
+# egress, our actor URL unreachable): it is not counted against anybody.
+AP_OUTAGE_FAIL_SHARE = 0.9
 # A key or actor fetch that failed is not repeated for this many seconds
 AP_FAILED_FETCH_TTL = int(os.environ.get("AP_FAILED_FETCH_TTL", "300"))
 DNS_TIMEOUT = 5
@@ -668,11 +673,16 @@ async def _deliver_post(token: str, post_data: dict, base_url: str):
     results = await asyncio.gather(*(one(url) for url in targets))
     ok = [url for url, good in results if good]
     failed = [url for url, good in results if not good]
+    if len(targets) > 1 and len(failed) >= AP_OUTAGE_FAIL_SHARE * len(targets):
+        logger.warning(f"AP: {len(failed)} of {len(targets)} inboxes failed for one post: counted as our own "
+                       f"outage, no failure is recorded")
+        failed = []
     try:
-        # One transaction for the whole post; followers of an inbox that keeps failing are dropped
-        dropped = await asyncio.to_thread(database.record_ap_delivery_results, ok, failed, AP_DROP_AFTER_FAILURES)
+        # One transaction for the whole post; followers of an inbox that has failed for days are dropped
+        dropped = await asyncio.to_thread(database.record_ap_delivery_results, ok, failed, AP_DROP_AFTER_FAILURES,
+                                          AP_DROP_AFTER_DAYS * 86400)
         if dropped:
-            logger.info(f"AP: dropped {dropped} follower(s) of inboxes that failed {AP_DROP_AFTER_FAILURES} deliveries in a row")
+            logger.info(f"AP: dropped {dropped} follower(s) of inboxes that kept failing")
     except Exception as e:
         logger.warning(f"AP: could not record delivery results: {e}")
 

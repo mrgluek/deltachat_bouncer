@@ -318,7 +318,7 @@ def handle_all_messages(bot, accid, event):
     
     # ── Away Check ──
     # The away table is tiny and cached (database.get_all_away_status): when nobody is away, a message
-    # costs no RPC and no query here; otherwise only the away members of the chat are looked at
+    # costs no RPC and no query here; otherwise the table is intersected with the cached member ids
     away_map = (database.get_all_away_status()
                 if msg.from_id > 9 and msg.from_id != config.DC_CONTACT_ID_SELF and not text.startswith("/") else {})
     if away_map:
@@ -348,11 +348,10 @@ def handle_all_messages(bot, accid, event):
                     config.logger.error(f"Error checking quote sender in away check: {e}")
 
         # 2. Check if this message mentions any away user in the current chat by their full name
-        try:
-            chat_contacts = bot.rpc.get_chat_contacts(accid, msg.chat_id)
-        except Exception as e:
-            config.logger.error(f"Failed to get chat contacts for away mention check: {e}")
-            chat_contacts = []
+        # The away table is intersected with the chat's member ids (cached for MEMBER_CACHE_SECONDS) first,
+        # so a message in a chat with no away member costs no RPC and no query
+        member_ids = dc_helpers.get_chat_member_ids(bot, accid, msg.chat_id) or set()
+        chat_contacts = [cid for cid in away_map if cid in member_ids]
 
         for contact_id in chat_contacts:
             if contact_id <= 9 or contact_id == msg.from_id or contact_id == config.DC_CONTACT_ID_SELF:

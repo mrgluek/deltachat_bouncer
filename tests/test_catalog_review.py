@@ -351,7 +351,11 @@ class TestGroupMirroring(CatalogReviewTestBase):
         broadcast = database.add_catalog_channel(603, "Broadcast", "", 0, "https://l/3", is_public=1)
         with database._writer_transaction() as conn:
             conn.execute("UPDATE catalog_channels SET submitted_by = ? WHERE chat_id = 601", (USER,))
-        types = {601: "Group", 602: "Group", 603: "InBroadcast"}
+        # a group submitted before 2.58.0 by a non-owner: mirroring is off, it is still a group
+        off_group = database.add_catalog_channel(604, "Off group", "", 0, "https://l/4", is_public=0)
+        with database._writer_transaction() as conn:
+            conn.execute("UPDATE catalog_channels SET submitted_by = ?, web_enabled = 0, status = 'pending' WHERE chat_id = 604", (USER,))
+        types = {601: "Group", 602: "Group", 603: "InBroadcast", 604: "Group"}
         self.bot.rpc.get_basic_chat_info.side_effect = lambda accid, chat_id: {"chat_type": types[chat_id], "name": "x"}
         with patch("channels.time.sleep"):
             channels.mark_existing_mirrored_groups(self.bot, 1)
@@ -359,11 +363,17 @@ class TestGroupMirroring(CatalogReviewTestBase):
         rows = {r["chat_id"]: r for r in database.get_all_catalog_channels()}
         self.assertEqual([rows[c]["is_group"] for c in (601, 602, 603)], [1, 1, 0])
         self.assertEqual([rows[c]["web_enabled"] for c in (601, 602, 603)], [1, 1, 1])  # nothing switched off or on
+        self.assertEqual((rows[604]["is_group"], rows[604]["web_enabled"]), (1, 0))
+        self.assertEqual(self.texts(604), [])  # not mirrored: no notice now ...
+        self.assertIsNone(database.get_web_channel_by_token(rows[604]["token"]))  # ... and no pending-preview exception
+        # ... but one when the admin turns it on later
+        catalog_review.set_web(self.bot, 1, rows[604]["id"], True)
+        self.assertEqual(len(self.texts(604)), 1)
         self.assertEqual(len(self.texts(601)), 1)   # the members of the member-submitted group were told
         self.assertEqual(self.texts(602), [])       # the admin added this one themself
         self.assertEqual(len(self.admin_msgs), 1)
         self.assertIn("/dchannelweb", self.admin_msgs[0])
-        self.assertEqual(database.get_config("group_mirror_audit_done"), "1")
+        self.assertEqual(database.get_config("group_mirror_audit_done_v2"), "1")
 
 
 class TestChannelSubmissions(CatalogReviewTestBase):

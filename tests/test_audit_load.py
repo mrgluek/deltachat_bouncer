@@ -34,8 +34,12 @@ class TestAwayCheck(unittest.TestCase):
         self.assertEqual(none.rpc_total, 0)
         self.assertLessEqual(none.db.total, n * 1 + 1)  # +1: the away table is read once
         two, n = r["2 members away, per message"]
-        self.assertLessEqual(two.rpc_total, n * 4)
+        self.assertLessEqual(two.rpc_total, n * 2 + 1)  # the member ids are read once; 2 contacts per message
         self.assertLessEqual(two.db.total, n * 4)
+        # away members who are not in the chat: ruled out from the cached member ids, no RPC at all
+        elsewhere, n = r["2 members away elsewhere, per message"]
+        self.assertEqual(elsewhere.rpc_total, 0)
+        self.assertLessEqual(elsewhere.db.total, n)
 
 
 class TestAutokick(unittest.TestCase):
@@ -248,7 +252,8 @@ class TestActivityPub(unittest.TestCase):
             async def deliver(inbox, body, key, key_id):
                 return "h0." not in inbox  # h0 never answers
             post = {"text": "hi", "msg_id": 1, "posted_at": time.time(), "media": []}
-            with patch.object(activitypub, "deliver_to_inbox", deliver), patch.object(activitypub, "AP_DROP_AFTER_FAILURES", 3):
+            with patch.object(activitypub, "deliver_to_inbox", deliver), patch.object(activitypub, "AP_DROP_AFTER_FAILURES", 3), \
+                patch.object(activitypub, "AP_DROP_AFTER_DAYS", 0):
                 for _ in range(2):
                     asyncio.run(activitypub._deliver_post(token, post, "https://example.org"))
                 self.assertEqual(database.get_ap_followers_count(token), 5)
@@ -256,6 +261,72 @@ class TestActivityPub(unittest.TestCase):
             followers = [f["follower_actor_id"] for f in database.get_ap_followers(token)]
             self.assertEqual(len(followers), 4)
             self.assertNotIn("https://h0.example/u", followers)
+        finally:
+            cleanup()
+
+    def test_short_outage_across_channels_on_one_shared_inbox_keeps_all_followers(self):
+        """10+ failed posts within an hour, in two channels behind one shared inbox: nobody is dropped."""
+        cleanup = lk.fresh_database()
+        try:
+            shared = "https://big.example/inbox"
+            tokens = [database.add_catalog_channel(90 + i, f"C{i}", "d", 5, f"https://i.delta.chat/#{i}", is_public=1)
+                      for i in range(2)]
+            for t in tokens:
+                for i in range(30):
+                    database.add_ap_follower(t, f"https://big.example/users/{t}{i}", f"https://big.example/u/{i}", shared)
+            now = 1_000_000.0
+            week = 7 * 86400
+            for k in range(25):
+                database.record_ap_delivery_results([], [shared], 10, week, now=now + k * 120)  # 25 posts in 50 min
+            self.assertEqual([database.get_ap_followers_count(t) for t in tokens], [30, 30])
+        finally:
+            cleanup()
+
+    def test_follower_failing_for_longer_than_the_period_is_dropped_and_success_resets(self):
+        cleanup = lk.fresh_database()
+        try:
+            token = database.add_catalog_channel(92, "C", "d", 5, "https://i.delta.chat/#q", is_public=1)
+            inbox = "https://slow.example/inbox"
+            database.add_ap_follower(token, "https://slow.example/u", inbox)
+            week, now = 7 * 86400, 1_000_000.0
+            for k in range(12):
+                self.assertEqual(database.record_ap_delivery_results([], [inbox], 10, week, now=now + k * 60), 0)
+            # a success in between starts the run again
+            database.record_ap_delivery_results([inbox], [], 10, week, now=now + 3600)
+            for k in range(12):
+                database.record_ap_delivery_results([], [inbox], 10, week, now=now + 4000 + k * 60)
+            self.assertEqual(database.get_ap_followers_count(token), 1)
+            # still failing a week after the first failure of this run: dropped
+            self.assertEqual(database.record_ap_delivery_results([], [inbox], 10, week, now=now + 4000 + week + 100), 1)
+            self.assertEqual(database.get_ap_followers_count(token), 0)
+        finally:
+            cleanup()
+
+    def test_pass_where_nearly_every_inbox_failed_is_our_outage_and_counts_for_nothing(self):
+        import activitypub
+        cleanup = lk.fresh_database()
+        try:
+            token = database.add_catalog_channel(93, "C", "d", 5, "https://i.delta.chat/#w", is_public=1)
+            for i in range(20):
+                database.add_ap_follower(token, f"https://h{i}.example/u", f"https://h{i}.example/inbox")
+
+            async def deliver(inbox, body, key, key_id):
+                return "h0." in inbox or "h1." in inbox  # 18 of 20 fail: 90 %
+            post = {"text": "hi", "msg_id": 1, "posted_at": time.time(), "media": []}
+            with patch.object(activitypub, "deliver_to_inbox", deliver), patch.object(activitypub, "AP_DROP_AFTER_FAILURES", 1), \
+                    patch.object(activitypub, "AP_DROP_AFTER_DAYS", 0):
+                asyncio.run(activitypub._deliver_post(token, post, "https://example.org"))
+            self.assertEqual(database.get_ap_followers_count(token), 20)
+            with database._reader_connection() as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM ap_followers WHERE failed_deliveries > 0 "
+                                              "OR first_failed_at IS NOT NULL").fetchone()[0], 0)
+            # one dead inbox among many is counted (and, with no waiting period, dropped)
+            async def deliver_one(inbox, body, key, key_id):
+                return "h5." not in inbox
+            with patch.object(activitypub, "deliver_to_inbox", deliver_one), patch.object(activitypub, "AP_DROP_AFTER_FAILURES", 1), \
+                    patch.object(activitypub, "AP_DROP_AFTER_DAYS", 0):
+                asyncio.run(activitypub._deliver_post(token, post, "https://example.org"))
+            self.assertEqual(database.get_ap_followers_count(token), 19)
         finally:
             cleanup()
 
@@ -345,6 +416,34 @@ class TestActivityPub(unittest.TestCase):
     def test_actor_documents_are_small(self):
         import activitypub
         self.assertLessEqual(activitypub.REMOTE_JSON_MAX_BYTES, 64 * 1024)
+
+
+class TestSmallFixes(unittest.TestCase):
+    def test_warning_loop_makes_no_query_per_candidate(self):
+        import moderation
+        with sc.world(inactive_share=0.5) as (core, bot, sent):
+            database.set_chat_monitored_since(sc.BIG, time.time() - 100 * lk.DAY)
+            database.set_chat_autokick(sc.BIG, 90)
+            overview = moderation._get_chat_autokick_overview(bot, lk.ACCID, sc.BIG, 90)
+            self.assertGreaterEqual(len(overview["warn_candidates"]), 100)
+            core.calls.clear()
+            with patch.object(database, "get_autokick_warning", side_effect=AssertionError("per candidate query")), \
+                    lk.Measure(core) as m:
+                moderation._perform_autokick_warnings_for_chat(bot, lk.ACCID, sc.BIG, 90, overview=overview)
+            # one DM per candidate is the point; the reads are: chat name + the writes of the warnings
+            self.assertLessEqual(m.db.reads, 3)
+
+    def test_batch_fallback_is_logged_once_per_method_at_warning(self):
+        core = lk.build_world(chats=2, big=1, big_members=10, messages_per_big=20, batch=False)
+        bot = lk.make_bot(core)
+        dc_helpers._fallback_warned.clear()
+        with self.assertLogs("bouncer_bot", level="WARNING") as logs:
+            dc_helpers.get_contacts_map(bot, lk.ACCID, [20, 21])
+            dc_helpers.get_contacts_map(bot, lk.ACCID, [22, 23])
+            dc_helpers.get_messages_map(bot, lk.ACCID, [m[0] for m in core.messages[sc.BIG][:3]])
+        text = "\n".join(logs.output)
+        self.assertEqual(text.count("get_contacts_by_ids failed"), 1)
+        self.assertEqual(text.count("get_messages failed"), 1)
 
 
 class TestPerSenderLimits(unittest.TestCase):
