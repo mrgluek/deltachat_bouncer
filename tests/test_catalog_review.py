@@ -432,6 +432,22 @@ class TestUpgradeDeletesPostsOfUnmirroredGroups(CatalogReviewTestBase):
         self.assertEqual(self.posts(701), 1)
         self.assertEqual(self.posts(701), 1)
 
+    def test_install_where_the_2_58_0_pass_already_ran(self):
+        """v2 flag set, group already marked is_group with mirroring off, posts present: deleted once."""
+        database.set_config("group_mirror_audit_done_v2", "1")
+        database.set_catalog_channel_is_group(701, True)
+        asked = []
+        self.bot.rpc.get_basic_chat_info.side_effect = lambda accid, chat_id: (
+            asked.append(chat_id) or {"chat_type": self.types[chat_id], "name": "x"})
+        self.run_pass()
+        self.assertEqual(self.posts(701), 0)
+        self.assertFalse(os.path.exists(self.files[701]))
+        self.assertEqual(self.posts(702), 3)
+        self.assertNotIn(701, asked)  # its type was known: no RPC for it
+        database.save_channel_post(chat_id=701, msg_id=7019, from_name="n", text="later", timestamp=1700001000)
+        self.run_pass()
+        self.assertEqual(self.posts(701), 1)
+
     def test_unreadable_chat_type_deletes_nothing_and_is_retried(self):
         def info(accid, chat_id):
             if chat_id == 701:

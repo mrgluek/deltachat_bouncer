@@ -1520,7 +1520,7 @@ def hard_remove_catalog_channel(chat_id: int) -> bool:
 
 
 def mark_groups_and_delete_their_posts(chat_ids) -> tuple[int, list[str]]:
-    """For groups whose web mirroring is off (the upgrade pass of 2.58.0): mark them is_group and delete
+    """For groups whose web mirroring is off (the upgrade pass of 2.58.1): mark them is_group and delete
     every stored post, in ONE transaction, so that a crash leaves either both or neither (an unmarked
     group is looked at again by the next start). Returns (posts deleted, media file paths of those posts);
     the caller removes the files after the commit. Only rows that are web_enabled = 0 are touched."""

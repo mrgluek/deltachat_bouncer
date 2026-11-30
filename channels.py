@@ -232,7 +232,8 @@ def _backfill_existing_catalog_channels(bot, accid):
 
 
 def mark_existing_mirrored_groups(bot, accid):
-    """Once, on the first start of 2.58.0 or later: find the groups among ALL catalog channels and mark
+    """Once (flag group_mirror_audit_done_v3), on the first start of 2.58.1 or later, also on an install where the
+    2.58.0 pass (flag _v2) already ran: find the groups among ALL catalog channels and mark
     them is_group, so that nothing more is read from a group that is not mirrored and the notice is posted
     if the admin turns mirroring on later.
 
