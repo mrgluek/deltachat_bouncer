@@ -232,22 +232,32 @@ def _backfill_existing_catalog_channels(bot, accid):
 
 
 def mark_existing_mirrored_groups(bot, accid):
-    """Once, on the first start of 2.58.0 or later: find the groups among ALL catalog channels (also those
-    whose mirroring is off) and mark them is_group, so that nothing more is read from a group that is not
-    mirrored and the notice is posted if the admin turns it on later. Groups that are MIRRORED now KEEP
-    their mirroring (nothing is switched off or on silently): the members of each one the bot admin did
-    not add themself are told in the group, and the admin gets the list with the command to stop each.
-    Posts already stored for groups whose mirroring is off are kept (not shown anywhere, not added to).
-    Rows already marked (by an earlier pass) are skipped, so nobody is told twice.
-    Retried on the next start while any chat cannot be read."""
-    if database.get_config("group_mirror_audit_done_v2") == "1":
+    """Once, on the first start of 2.58.0 or later: find the groups among ALL catalog channels and mark
+    them is_group, so that nothing more is read from a group that is not mirrored and the notice is posted
+    if the admin turns mirroring on later.
+
+    - Groups that are MIRRORED now KEEP their mirroring and their posts (nothing is switched off or on
+      silently): the members of each one the bot admin did not add themself are told in the group, and the
+      admin gets the list with the command to stop each.
+    - Groups whose mirroring is OFF now (web_enabled = 0, also those marked by an earlier pass) get the
+      posts stored from them DELETED (rows, and the media files of those posts; one transaction with the
+      marking, files after the commit). Broadcast channels are never touched.
+    - A chat whose type cannot be read is left alone (nothing deleted) and the pass is not marked done,
+      so the next start tries again. Rows already marked are not announced twice; a second run deletes
+      nothing. Not deleted: the channel picture cache (avatar.png), followers, the catalog row."""
+    if database.get_config("group_mirror_audit_done_v3") == "1":
         return
     try:
         time.sleep(5)
-        rows = [ch for ch in database.get_all_catalog_channels() if not ch.get("is_group")]
+        rows = database.get_all_catalog_channels()
         complete = True
         listed = []
+        purge = []  # off-groups: chat ids whose stored posts go
         for ch in rows:
+            if ch.get("is_group"):
+                if ch.get("web_enabled") == 0:
+                    purge.append(ch["chat_id"])  # type known from an earlier pass
+                continue
             try:
                 info = bot.rpc.get_basic_chat_info(accid, ch["chat_id"])
             except Exception as e:
@@ -256,15 +266,24 @@ def mark_existing_mirrored_groups(bot, accid):
                 continue
             if str(_chat_field(info, "chat_type")) != "Group":
                 continue
-            database.set_catalog_channel_is_group(ch["chat_id"], True)
             if ch.get("web_enabled") not in (None, 1):
-                continue  # not mirrored: nothing to announce
+                purge.append(ch["chat_id"])  # marked together with the deletion, below
+                continue
+            database.set_catalog_channel_is_group(ch["chat_id"], True)
             by_user = bool(ch.get("submitted_by"))
             if by_user:
                 catalog_review.announce_group_mirroring(bot, accid, ch)
             listed.append(f"• /dchannel{ch['id']} **{ch.get('name')}** — "
                           f"{'submitted by a member' if by_user else 'added by you'}"
                           f"{', members told in the group' if by_user else ''} — stop: /dchannelweb{ch['id']}off")
+        posts, paths = database.mark_groups_and_delete_their_posts(purge)
+        for path in paths:  # after the commit; a failure is logged by delete_file and is not fatal
+            try:
+                channel_media.delete_file(path)
+            except Exception as e:
+                config.logger.warning(f"Could not remove a stored file of an unmirrored group: {e}")
+        config.logger.info(f"Group mirroring upgrade pass: {len(purge)} group(s) with mirroring off, "
+                           f"{posts} stored post(s) deleted, {len(paths)} media file(s)")
         if listed:
             catalog_review._notify_admin(
                 bot, accid,
@@ -272,7 +291,7 @@ def mark_existing_mirrored_groups(bot, accid):
                 "Their mirroring stays as it was; from now on a group is mirrored only when you turn it on.\n\n"
                 + "\n".join(listed))
         if complete:
-            database.set_config("group_mirror_audit_done_v2", "1")
+            database.set_config("group_mirror_audit_done_v3", "1")
     except Exception as e:
         config.logger.warning(f"Error in mark_existing_mirrored_groups: {e}")
 
