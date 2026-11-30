@@ -237,10 +237,11 @@ def mark_existing_mirrored_groups(bot, accid):
     mirrored and the notice is posted if the admin turns it on later. Groups that are MIRRORED now KEEP
     their mirroring (nothing is switched off or on silently): the members of each one the bot admin did
     not add themself are told in the group, and the admin gets the list with the command to stop each.
-    Posts already stored for groups whose mirroring is off are kept (not shown anywhere, not added to).
+    Posts already stored for groups whose mirroring is off are deleted once by purge_unmirrored_group_posts (2.58.1).
     Rows already marked (by an earlier pass) are skipped, so nobody is told twice.
     Retried on the next start while any chat cannot be read."""
     if database.get_config("group_mirror_audit_done_v2") == "1":
+        purge_unmirrored_group_posts()
         return
     try:
         time.sleep(5)
@@ -273,8 +274,30 @@ def mark_existing_mirrored_groups(bot, accid):
                 + "\n".join(listed))
         if complete:
             database.set_config("group_mirror_audit_done_v2", "1")
+            purge_unmirrored_group_posts()
     except Exception as e:
         config.logger.warning(f"Error in mark_existing_mirrored_groups: {e}")
+
+
+def purge_unmirrored_group_posts():
+    """Once, since 2.58.1 (owner decision): delete the posts stored before 2.58.0 for groups whose web
+    mirroring is off, with their media files. Needs the group marking above (is_group) to be complete, so
+    it runs only after group_mirror_audit_done_v2 is set. group_mirror_purge_done_v1 is set only after the
+    deletion finished; a crash leaves it unset and the next start finishes the rest. Broadcast channels,
+    mirrored groups and the catalog entries are not touched. Nothing is sent to anyone (the existing
+    post cleanup sends no ActivityPub Delete either)."""
+    if database.get_config("group_mirror_purge_done_v1") == "1":
+        return
+    try:
+        done = database.purge_unmirrored_group_posts()
+        if done["posts"]:
+            import web.routes
+            web.routes.invalidate_channel_cache()
+        database.set_config("group_mirror_purge_done_v1", "1")
+        config.logger.info(f"Group mirror purge: removed {done['posts']} posts of {done['channels']} "
+                           f"non-mirrored groups and {done['files']} media files")
+    except Exception as e:
+        config.logger.warning(f"Group mirror purge failed, will retry on the next start: {e}")
 
 
 def short_description(text: str, limit: int) -> str:
