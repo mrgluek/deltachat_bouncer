@@ -20,24 +20,16 @@ def _get_top_posters(bot, accid, chat_id, limit=10, hours=24):
     since = now - (hours * 3600)
     
     try:
-        # Get all message IDs in the chat
-        msg_ids = bot.rpc.get_message_ids(accid, chat_id, False, False)
-        
         counts = {} # {contact_id: count}
-        # Iterate backwards until we hit the time limit
-        for msg_id in reversed(msg_ids):
-            try:
-                # We need the timestamp and from_id
-                msg = bot.rpc.get_message(accid, msg_id)
-                if msg.timestamp < since:
-                    break
-                
-                # Ignore system contacts (ID <= 9)
-                if msg.from_id > 9:
-                    counts[msg.from_id] = counts.get(msg.from_id, 0) + 1
-            except Exception:
-                continue
-        
+        # Newest first, read in batches of config.RPC_BATCH_SIZE (one get_messages call instead of one
+        # get_message per message), until a message is older than the window
+        for _msg_id, msg in dc_helpers.iter_recent_messages(bot, accid, chat_id, None):
+            if msg.timestamp < since:
+                break
+            # Ignore system contacts (ID <= 9)
+            if msg.from_id > 9:
+                counts[msg.from_id] = counts.get(msg.from_id, 0) + 1
+
         # Sort by count
         sorted_posters = sorted(counts.items(), key=lambda x: x[1], reverse=True)
         return sorted_posters[:limit]
@@ -205,26 +197,28 @@ def _get_chat_autokick_overview(bot, accid, chat_id: int, days: int) -> dict:
     ignored_count = 0
     away_count = 0
 
-    for contact_id in contacts:
-        if contact_id == config.DC_CONTACT_ID_SELF or contact_id <= 9:
-            continue
-        if dc_helpers._is_dc_admin(bot, accid, contact_id):
-            continue
+    # Reads for the whole chat, one call each (this used to be about 4 RPC and 5 queries per member):
+    # the members' contacts in one batch, first-seen times, this chat's warnings, the away table and
+    # the ignore list, all read once before the loop
+    member_ids = [c for c in contacts if c != config.DC_CONTACT_ID_SELF and c > 9]
+    contact_map = dc_helpers.get_contacts_map(bot, accid, member_ids)
+    first_seen_map = database.get_contacts_first_seen(member_ids)
+    warnings = database.get_autokick_warnings_for_chat(chat_id)
+    away = database.get_all_away_status()
+    ignored_fps = None  # loaded on the first member past the warning threshold
 
+    for contact_id in member_ids:
+        contact = contact_map.get(contact_id)
+        if contact is None:
+            config.logger.error(f"Error checking contact {contact_id} in autokick candidates: contact not readable")
+            continue
         try:
-            contact = bot.rpc.get_contact(accid, contact_id)
             if contact.address and contact.address.lower() == "deltachat@system.local":
                 continue
 
-            total_members += 1
-
-            # Exempt users whose cryptographic fingerprint is in the ignore list
-            if dc_helpers._is_contact_autokick_ignored(bot, accid, contact_id, contact=contact):
-                ignored_count += 1
-                continue
-
             # Exempt users who currently have an active /away status
-            if database.get_away_status(contact_id) is not None:
+            if contact_id in away:
+                total_members += 1
                 away_count += 1
                 continue
 
@@ -236,8 +230,8 @@ def _get_chat_autokick_overview(bot, accid, chat_id: int, days: int) -> dict:
             name = contact.name or contact.display_name or "Unknown"
             address = contact.address or "no_email@example.com"
 
+            first_seen = first_seen_map.get(contact_id)
             if last_seen == 0:
-                first_seen = database.get_contact_first_seen(contact_id)
                 if first_seen is not None:
                     inactive_duration = now - first_seen
                     days_ago = int(inactive_duration / (24 * 3600))
@@ -253,7 +247,8 @@ def _get_chat_autokick_overview(bot, accid, chat_id: int, days: int) -> dict:
 
             # If the user is currently active (less than warning threshold), clear any old warning
             if inactive_duration < warn_threshold_seconds:
-                if database.get_autokick_warning(chat_id, contact_id) is not None:
+                total_members += 1
+                if contact_id in warnings:
                     database.clear_autokick_warning(chat_id, contact_id)
 
                 if last_seen == 0:
@@ -263,6 +258,18 @@ def _get_chat_autokick_overview(bot, accid, chat_id: int, days: int) -> dict:
                         earliest_warn_days = days_left
                 else:
                     active_count += 1
+                continue
+
+            # Only a member past the warning threshold can be warned or kicked, so only now are the
+            # admin and the ignore list asked (they need the key fingerprint: an RPC call, cached)
+            if dc_helpers._is_dc_admin(bot, accid, contact_id):
+                continue
+            total_members += 1
+            if ignored_fps is None:
+                ignored_fps = {fp for fp, _note, _at in database.get_all_autokick_ignored_fingerprints()}
+            if dc_helpers._is_contact_autokick_ignored(bot, accid, contact_id, contact=contact,
+                                                       ignored_fps=ignored_fps):
+                ignored_count += 1
                 continue
 
             candidate = {
@@ -277,7 +284,7 @@ def _get_chat_autokick_overview(bot, accid, chat_id: int, days: int) -> dict:
 
             # Only kick if inactive for >= days AND user has already received a warning at least 24h ago
             if inactive_duration >= kick_threshold_seconds:
-                warned_at = database.get_autokick_warning(chat_id, contact_id)
+                warned_at = warnings.get(contact_id)
                 if warned_at is not None and (now - warned_at >= 86400):
                     kick_candidates.append(candidate)
 
@@ -306,7 +313,8 @@ def _get_chat_autokick_candidates(bot, accid, chat_id: int, days: int) -> tuple[
     return overview["warn_candidates"], overview["kick_candidates"]
 
 
-def _perform_autokick_warnings_for_chat(bot, accid, chat_id: int, days: int, force_group: bool = False) -> list[dict]:
+def _perform_autokick_warnings_for_chat(bot, accid, chat_id: int, days: int, force_group: bool = False,
+                                        overview: dict | None = None) -> list[dict]:
     """Check inactive members in chat_id and issue warnings:
     1. Send private 1-on-1 warning to newly detected candidates.
     2. Broadcast daily warning in group chat (once every 24h).
@@ -316,7 +324,9 @@ def _perform_autokick_warnings_for_chat(bot, accid, chat_id: int, days: int, for
         return []
 
     now = time.time()
-    warn_candidates, _ = _get_chat_autokick_candidates(bot, accid, chat_id, days)
+    if overview is None:
+        overview = _get_chat_autokick_overview(bot, accid, chat_id, days)
+    warn_candidates = overview["warn_candidates"]
     if not warn_candidates:
         return []
 
@@ -376,14 +386,16 @@ def _perform_autokick_warnings_for_chat(bot, accid, chat_id: int, days: int, for
     return warn_candidates
 
 
-def _perform_autokick_for_chat(bot, accid, chat_id: int, days: int) -> list[dict]:
+def _perform_autokick_for_chat(bot, accid, chat_id: int, days: int, overview: dict | None = None) -> list[dict]:
     """Check inactive members in chat_id and kick anyone inactive for >= days WHO HAS RECEIVED A WARNING.
     Returns a list of kicked member info dicts: [{'id': ..., 'name': ..., 'address': ..., 'reason': ...}].
     """
     if days <= 0:
         return []
 
-    _, kick_candidates = _get_chat_autokick_candidates(bot, accid, chat_id, days)
+    if overview is None:
+        overview = _get_chat_autokick_overview(bot, accid, chat_id, days)
+    kick_candidates = overview["kick_candidates"]
     kicked_members = []
 
     for c in kick_candidates:
@@ -406,48 +418,83 @@ def _perform_autokick_for_chat(bot, accid, chat_id: int, days: int) -> list[dict
     return kicked_members
 
 
+GROUP_TYPES = {"Group", "Mailinglist", "OutBroadcast", "InBroadcast"}
+# A chat's type never changes, so get_basic_chat_info is asked once per chat and process (it used to be
+# asked for every chat twice an hour: by the monitor and again by the ban sweep). Keyed by rpc object.
+_chat_type_cache: dict = {}
+
+
+def _chat_type_map(bot, accid, chats) -> dict:
+    """{chat_id: chat type} for the int ids in chats; only chats not seen before cost an RPC call."""
+    out = {}
+    for chat_id in chats:
+        if not isinstance(chat_id, int):
+            continue
+        key = (accid, chat_id)
+        entry = _chat_type_cache.get(key)
+        if entry is not None and entry[0] is bot.rpc:
+            out[chat_id] = entry[1]
+            continue
+        try:
+            info = bot.rpc.get_basic_chat_info(accid, chat_id)
+            ctype = str(info.get('chat_type', 'Single') if isinstance(info, dict) else getattr(info, 'chat_type', 'Single'))
+        except Exception as e:
+            config.logger.error(f"Error reading chat {chat_id} in background monitor: {e}")
+            continue
+        if len(_chat_type_cache) > 20000:
+            _chat_type_cache.clear()
+        _chat_type_cache[key] = (bot.rpc, ctype)
+        out[chat_id] = ctype
+    return out
+
+
+def _monitor_pass(bot, accid, chats, chat_types):
+    """The hourly autokick work over the chat list: monitored_since and autokick days for every chat
+    come from one query, new groups are started in one transaction, and each autokick chat gets one
+    overview that both the warning and the kick step use."""
+    chat_rows = database.get_all_chats_info()
+    groups = [c for c in chats if chat_types.get(c) in GROUP_TYPES]
+    new_groups = [c for c in groups if chat_rows.get(c, (None, 0))[0] is None]
+    if new_groups:
+        config.logger.info(f"Started monitoring {len(new_groups)} new group(s): {new_groups[:20]}")
+        database.set_chats_monitored_since_many(new_groups, time.time())
+    for chat_id in groups:
+        try:
+            autokick_days = chat_rows.get(chat_id, (None, 0))[1] or 0
+            if autokick_days > 0:
+                overview = _get_chat_autokick_overview(bot, accid, chat_id, autokick_days)
+                _perform_autokick_warnings_for_chat(bot, accid, chat_id, autokick_days, overview=overview)
+                _perform_autokick_for_chat(bot, accid, chat_id, autokick_days, overview=overview)
+        except Exception as e:
+            config.logger.error(f"Error checking chat {chat_id} in background monitor: {e}")
+
+
 def _background_monitor_loop(bot, accid):
     config.logger.info("Background monitor task started.")
     time.sleep(10) # Wait for bot to connect and sync
     while True:
         try:
-            # Reconcile bans on startup (after sync) and each hour, including unknown contact IDs.
-            try:
-                ban_sweep(bot, accid)
-            except Exception as ban_err:
-                config.logger.warning(f"Ban sweep failed: {ban_err}")
-
             try:
                 chats = bot.rpc.get_chatlist_entries(accid, None, None, None)
                 config.logger.info(f"Background check: tracking {len(chats)} chats")
             except Exception as e:
                 config.logger.error(f"get_chatlist_entries failed: {e}")
                 chats = []
-            
-            GROUP_TYPES = {"Group", "Mailinglist", "OutBroadcast", "InBroadcast"}
+            chat_types = _chat_type_map(bot, accid, chats)
 
-            for chat_id in chats:
-                try:
-                    if not isinstance(chat_id, int):
-                        continue
+            # Reconcile bans on startup (after sync) and each hour, including unknown contact IDs.
+            try:
+                ban_sweep(bot, accid, chat_types=chat_types if chats else None)
+            except Exception as ban_err:
+                config.logger.warning(f"Ban sweep failed: {ban_err}")
 
-                    chat = bot.rpc.get_basic_chat_info(accid, chat_id)
-                    chat_type = chat.get('chat_type', 'Single') if isinstance(chat, dict) else getattr(chat, 'chat_type', 'Single')
+            _monitor_pass(bot, accid, chats, chat_types)
 
-                    if str(chat_type) in GROUP_TYPES:
-                        # Ensure monitored_since is set for new groups
-                        if database.get_chat_monitored_since(chat_id) is None:
-                            config.logger.info(f"Started monitoring new group: {chat_id}")
-                            database.set_chat_monitored_since(chat_id, time.time())
+            try:
+                _delete_unused_created_groups(bot, accid)
+            except Exception as e:
+                config.logger.warning(f"Unused group cleanup failed: {e}")
 
-                        # Run autokick check if enabled for this group
-                        autokick_days = database.get_chat_autokick(chat_id)
-                        if autokick_days > 0:
-                            _perform_autokick_warnings_for_chat(bot, accid, chat_id, autokick_days)
-                            _perform_autokick_for_chat(bot, accid, chat_id, autokick_days)
-                except Exception as e:
-                    config.logger.error(f"Error checking chat {chat_id} in background monitor: {e}")
-            
             # Refresh member counts for all catalog chats and channels
             _refresh_catalog_member_counts(bot, accid)
 
@@ -475,10 +522,38 @@ def _background_monitor_loop(bot, accid):
         time.sleep(3600) # Check every hour
 
 
+def _delete_unused_created_groups(bot, accid):
+    """Delete /newgroup groups where the bot is still the only member after NEWGROUP_UNUSED_HOURS; a group
+    somebody joined is a real group and is no longer tracked. Reads only the groups that are due."""
+    if config.NEWGROUP_UNUSED_HOURS <= 0:
+        return 0
+    deleted = 0
+    for chat_id in database.get_created_groups_before(time.time() - config.NEWGROUP_UNUSED_HOURS * 3600):
+        try:
+            members = [c for c in bot.rpc.get_chat_contacts(accid, chat_id) if c != config.DC_CONTACT_ID_SELF]
+        except Exception as e:
+            config.logger.warning(f"Unused group check: chat {chat_id} unreadable ({e}), no longer tracked")
+            database.remove_created_group(chat_id)
+            continue
+        if members:
+            database.remove_created_group(chat_id)  # in use
+            continue
+        try:
+            bot.rpc.delete_chat(accid, chat_id)
+            deleted += 1
+            config.logger.info(f"Deleted unused /newgroup chat {chat_id}")
+        except Exception as e:
+            config.logger.warning(f"Could not delete unused chat {chat_id}: {e}")
+            continue  # tried again in the next pass
+        database.remove_created_group(chat_id)
+    return deleted
+
+
 def _refresh_catalog_member_counts(bot, accid):
     """Refresh member counts for all catalog chats and channels."""
     updated = 0
-    
+    first_seen_ids: set = set()  # first-seen rows for every member of every entry: one transaction at the end
+
     # Catalog chats
     try:
         catalog_chats = database.get_all_catalog_chats()
@@ -489,9 +564,7 @@ def _refresh_catalog_member_counts(bot, accid):
                 now = time.time()
                 member_count = sum(1 for c in contacts if c != 1)
                 # Seed first_seen for all contacts in a single batch transaction
-                valid_contacts = [c for c in contacts if c != 1]
-                if valid_contacts:
-                    database.ensure_contacts_first_seen_batch(valid_contacts, now)
+                first_seen_ids.update(c for c in contacts if c != 1)
                 old_count = cat_chat.get('member_count', 0)
                 if member_count != old_count:
                     database.update_catalog_chat_member_count(chat_id, member_count)
@@ -512,9 +585,7 @@ def _refresh_catalog_member_counts(bot, accid):
                 now = time.time()
                 member_count = sum(1 for c in contacts if c != 1)
                 # Seed first_seen for all contacts in a single batch transaction
-                valid_contacts = [c for c in contacts if c != 1]
-                if valid_contacts:
-                    database.ensure_contacts_first_seen_batch(valid_contacts, now)
+                first_seen_ids.update(c for c in contacts if c != 1)
                 old_count = cat_chan.get('member_count', 0)
                 if member_count != old_count:
                     database.update_catalog_channel_member_count(chat_id, member_count)
@@ -525,6 +596,11 @@ def _refresh_catalog_member_counts(bot, accid):
     except Exception as e:
         config.logger.error(f"Failed to load catalog channels for member refresh: {e}")
     
+    try:
+        database.ensure_contacts_first_seen_batch(sorted(first_seen_ids), time.time())
+    except Exception as e:
+        config.logger.error(f"Failed to record first-seen times in the member refresh: {e}")
+
     config.logger.info(f"Catalog member count refresh complete: {updated} updated")
 
 
@@ -917,7 +993,9 @@ def _fingerprints(bot, accid, contact_id) -> list[str]:
     return [x.strip() for x in (fp or "").upper().split(",") if x.strip()]
 
 
-def _group_chat_ids(bot, accid, chat_ids=None) -> list[int]:
+def _group_chat_ids(bot, accid, chat_ids=None, chat_types=None) -> list[int]:
+    if chat_types is not None:
+        return [c for c, t in chat_types.items() if t in BAN_CHAT_TYPES]
     try:
         chats = chat_ids if chat_ids is not None else bot.rpc.get_chatlist_entries(accid, None, None, None)
     except Exception as e:
@@ -946,7 +1024,7 @@ def _remove_from(bot, accid, chat_id, contact_id) -> bool:
         return False
 
 
-def ban_sweep(bot, accid, deep_fps: set | None = None, chat_ids=None) -> int:
+def ban_sweep(bot, accid, deep_fps: set | None = None, chat_ids=None, chat_types=None) -> int:
     """Reconcile group members, caching resolved keys for the process lifetime.
 
     Periodic scans resolve at most BAN_RESOLVE_LIMIT uncached contacts per run, rotating
@@ -957,7 +1035,7 @@ def ban_sweep(bot, accid, deep_fps: set | None = None, chat_ids=None) -> int:
         return 0
     known_ids = {b["contact_id"] for b in banned if b["contact_id"]}
     fps = deep_fps if deep_fps is not None else {b["fingerprint"] for b in banned}
-    groups = _group_chat_ids(bot, accid, chat_ids)
+    groups = _group_chat_ids(bot, accid, chat_ids, chat_types)
     memberships = {}
     for chat_id in groups:
         try:
@@ -1204,4 +1282,9 @@ def top_command(bot, accid, event, skip_cooldown: bool = False):
             return
     
     state._chat_top_anti_spam[msg.chat_id] = now
-    dc_helpers._send(bot, accid, msg.chat_id, _get_top_posters_report(bot, accid, msg.chat_id))
+    # Reading a day of messages is many RPC calls: off the event thread
+    dc_helpers.run_heavy(bot, accid, msg, "top", _top_work, bot, accid, msg.chat_id)
+
+
+def _top_work(bot, accid, chat_id):
+    dc_helpers._send(bot, accid, chat_id, _get_top_posters_report(bot, accid, chat_id))

@@ -599,7 +599,7 @@ def _cache_put(key, text):
             state._whois_cache.pop(oldest, None)
 
 
-def _worker(bot, accid, chat_id, msg_id, kind, value, key):
+def _worker(bot, accid, chat_id, msg_id, kind, value, key, sender=None):
     try:
         text = _cache_get(key)
         if text is None:
@@ -615,6 +615,7 @@ def _worker(bot, accid, chat_id, msg_id, kind, value, key):
     finally:
         with state._whois_lock:
             state._whois_pending -= 1
+        dc_helpers.release_sender_slot("whois", sender)
 
 
 _pool = ThreadPoolExecutor(max_workers=config.WHOIS_WORKERS, thread_name_prefix="whois")
@@ -649,13 +650,18 @@ def whois_command(bot, accid, event):
     if cached is not None:
         dc_helpers._send(bot, accid, msg.chat_id, cached, reply_to_id=msg.id)
         return
+    if not dc_helpers.acquire_sender_slot("whois", msg.from_id):
+        dc_helpers._send(bot, accid, msg.chat_id, "⏳ You already have WHOIS lookups waiting, please wait for them.",
+                         reply_to_id=msg.id)
+        return
     with state._whois_lock:
         full = state._whois_pending >= config.WHOIS_MAX_QUEUE
         if not full:
             state._whois_pending += 1
     if full:
+        dc_helpers.release_sender_slot("whois", msg.from_id)
         dc_helpers._send(bot, accid, msg.chat_id, "⏳ The WHOIS queue is full, please try again in a minute.",
                          reply_to_id=msg.id)
         return
     dc_helpers._react(bot, accid, msg.id, "⏳")
-    _pool.submit(_worker, bot, accid, msg.chat_id, msg.id, kind, value, key)
+    _pool.submit(_worker, bot, accid, msg.chat_id, msg.id, kind, value, key, msg.from_id)

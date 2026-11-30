@@ -22,6 +22,7 @@ _chat_bounce_anti_spam: dict[int, float] = {}
 _chat_top_anti_spam: dict[int, float] = {}
 _chat_invite_anti_spam: dict[int, float] = {}
 _newgroup_anti_spam: dict[int, float] = {}  # keyed by sender contact id, not chat
+_join_request_anti_spam: dict[int, float] = {}  # /chat<ID> join requests, keyed by sender contact id
 _chat_anti_spam = _chat_bounce_anti_spam  # alias for backwards compatibility
 _chat_relays_anti_spam: dict[int, float] = {}
 _chat_search_anti_spam: dict[int, float] = {}
@@ -30,6 +31,7 @@ _virus_anti_spam: dict[int, float] = {}  # keyed by sender contact id
 _virus_cooldown_notified: dict[int, float] = {}  # sender -> notified cooldown window
 _command_queue_lock = threading.Lock()
 _command_pending: dict[str, int] = {}
+_sender_pending: dict[tuple, int] = {}  # (queue name, sender id) -> jobs waiting + running
 _chat_slap_anti_spam: dict[int, float] = {}
 _mention_anti_spam: dict[tuple[int, int], float] = {}  # keyed by (chat id, sender id)
 _chat_sticker_anti_spam: dict[int, float] = {}
@@ -39,6 +41,8 @@ _domain_locks: dict[str, threading.Lock] = {}
 _domain_locks_lock = threading.Lock()
 _cmping_global_lock = threading.Lock()
 _chat_cmcall_anti_spam: dict[int, float] = {}
+_chat_cmpinglist_anti_spam: dict[int, float] = {}
+_chat_cmcallstatus_anti_spam: dict[int, float] = {}
 _cmcall_global_lock = threading.Lock()
 
 # Echo call service (calls.EchoCallManager), set in on_start when enabled
@@ -67,6 +71,7 @@ FAQ_MEDIA_DIR = os.path.join(os.getenv("DC_DB_DIR", "data"), "faq")
 _faq_anti_spam: dict[tuple[int, str], float] = {}  # (chat_id, topic) -> last answer
 _faq_bot_cache: dict[int, tuple[float, bool]] = {}  # chat_id -> (checked_at, present)
 bot_invite_link_cache = {}
+_avatar_miss_cache: dict[str, float] = {}  # channel token -> until when "no picture" is remembered
 index_page_html_cache = None
 
 # VirusTotal global lock and rate-limiting

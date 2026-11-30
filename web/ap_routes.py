@@ -111,7 +111,10 @@ async def handle_ap_inbox(request):
         if not channel or channel.get('is_deleted'):
             return web.Response(status=404, text="Channel not found")
     elif act_type not in ("Delete",):
-        config.logger.warning(f"Could not resolve target channel token from AP activity: {activity}")
+        # Type and actor only: the body is sent by anybody and can be 64 KB
+        actor = activity.get("actor") if isinstance(activity.get("actor"), str) else ""
+        config.logger.warning(f"Could not resolve target channel token from AP activity: "
+                              f"type={str(act_type)[:40]!r} actor={actor[:200]!r}")
         return web.Response(status=404, text="Target channel not found")
 
     # Fast preliminary verification (Date freshness, Digest match, KeyId URL safety) before remote fetch
@@ -184,6 +187,16 @@ async def handle_ap_inbox(request):
                             if isinstance(item, dict) and item.get("publicKeyPem"):
                                 follower_pk = item["publicKeyPem"]
                                 break
+                    # Caps (audit #5): a channel takes at most AP_MAX_FOLLOWERS_PER_CHANNEL followers and at
+                    # most AP_MAX_FOLLOWERS_PER_HOST from one host; a follower already stored may refresh
+                    if not database.has_ap_follower(token, follower_id):
+                        follower_host = urllib.parse.urlparse(follower_id).netloc.lower()
+                        if database.get_ap_followers_count(token) >= config.AP_MAX_FOLLOWERS_PER_CHANNEL:
+                            config.logger.warning(f"AP follow refused: channel {token} has the maximum of followers")
+                            return web.Response(status=202, text="Accepted")
+                        if database.count_ap_followers_of_host(token, follower_host) >= config.AP_MAX_FOLLOWERS_PER_HOST:
+                            config.logger.warning(f"AP follow refused: channel {token} has the maximum of followers from {follower_host}")
+                            return web.Response(status=202, text="Accepted")
                     database.add_ap_follower(
                         token, follower_id, inbox or shared_inbox, shared_inbox,
                         follower_public_key=follower_pk
@@ -467,14 +480,16 @@ async def handle_api_v1_instance(request):
     domain = parsed.netloc or getattr(request, "host", "") or "localhost"
     channels = database.get_all_catalog_channels(include_deleted=False)
     posts_count = database.get_total_channel_posts_count()
-    admin_email = database.get_config("admin_dc_email") or database.get_config("admin_email") or ""
+    # The contact address of the instance: empty unless INSTANCE_CONTACT_EMAIL is set in .env. It used
+    # to be the admin's own Delta Chat address, given to anybody who asked.
+    contact_email = config.INSTANCE_CONTACT_EMAIL
 
     data = {
         "uri": domain,
         "title": "Delta Chat Bouncer Channel Relay",
         "short_description": "Delta Chat channel broadcast to the Fediverse (ActivityPub)",
         "description": f"Delta Chat channel broadcast to the Fediverse (ActivityPub). Follow channels as @<token>@{domain}",
-        "email": admin_email,
+        "email": contact_email,
         "version": f"{config.VERSION} (compatible; DeltaChatBouncer)",
         "urls": {
             "streaming_api": ""

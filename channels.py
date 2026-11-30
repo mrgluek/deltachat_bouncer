@@ -38,6 +38,12 @@ def _ingest_channel_post(bot, accid, msg, catalog_channel: dict, token: str):
         if not chat_id:
             return
 
+        # A group whose web mirroring is off is not read at all (audit #11): its members never agreed to
+        # a public copy. Checked on the stored row, as the dict passed in may be older than the admin's switch.
+        stored = database.get_catalog_channel_by_chat_id(chat_id)
+        if stored and stored.get("is_group") and stored.get("web_enabled") == 0:
+            return
+
         # Safety net: if the rename/avatar info message was missed, catch up on the next post.
         sync_channel_profile(bot, accid, chat_id)
 
@@ -223,6 +229,48 @@ def _backfill_existing_catalog_channels(bot, accid):
                     config.logger.warning(f"Failed to get messages for channel {chat_id}: {ce}")
     except Exception as e:
         config.logger.warning(f"Error in _backfill_existing_catalog_channels: {e}")
+
+
+def mark_existing_mirrored_groups(bot, accid):
+    """Once, on the first start of 2.58.0 or later: find the groups among the channels that are mirrored
+    to the web. They KEEP their mirroring (nothing is switched off or on silently); they are marked
+    as groups, the members of each group the bot admin did not add themself are told in the group
+    that it is mirrored, and the admin gets the list with the command to stop each one.
+    Retried on the next start while any chat cannot be read."""
+    if database.get_config("group_mirror_audit_done") == "1":
+        return
+    try:
+        time.sleep(5)
+        rows = [ch for ch in database.get_all_catalog_channels()
+                if ch.get("web_enabled") in (None, 1) and not ch.get("is_group")]
+        complete = True
+        listed = []
+        for ch in rows:
+            try:
+                info = bot.rpc.get_basic_chat_info(accid, ch["chat_id"])
+            except Exception as e:
+                config.logger.warning(f"Mirrored group check: chat {ch['chat_id']} unreadable ({e}), will retry")
+                complete = False
+                continue
+            if str(_chat_field(info, "chat_type")) != "Group":
+                continue
+            database.set_catalog_channel_is_group(ch["chat_id"], True)
+            by_user = bool(ch.get("submitted_by"))
+            if by_user:
+                catalog_review.announce_group_mirroring(bot, accid, ch)
+            listed.append(f"• /dchannel{ch['id']} **{ch.get('name')}** — "
+                          f"{'submitted by a member' if by_user else 'added by you'}"
+                          f"{', members told in the group' if by_user else ''} — stop: /dchannelweb{ch['id']}off")
+        if listed:
+            catalog_review._notify_admin(
+                bot, accid,
+                "🔎 **Groups mirrored to the web:** these catalog entries are groups, not broadcast channels. "
+                "Their mirroring stays as it was; from now on a group is mirrored only when you turn it on.\n\n"
+                + "\n".join(listed))
+        if complete:
+            database.set_config("group_mirror_audit_done", "1")
+    except Exception as e:
+        config.logger.warning(f"Error in mark_existing_mirrored_groups: {e}")
 
 
 def short_description(text: str, limit: int) -> str:
@@ -487,8 +535,12 @@ def bg_channel_join_worker(bot, accid, admin_chat_id, url, chat_name, qr_info=No
         # join completes are cached by the normal incoming-message handler.
         description = _channel_description(bot, accid, joined_chat_id, chat_type)
         token = database.add_catalog_channel(joined_chat_id, c_name, description, 0, url, is_public=0)
+        is_group = catalog_review.kind_is_group(kind) or str(chat_type) == "Group"
+        if is_group:
+            database.set_catalog_channel_is_group(joined_chat_id, True)
         ch = database.get_catalog_channel_by_chat_id(joined_chat_id)
         ch_id = ch['id'] if ch else ""
+        mirror_notice = (lambda: catalog_review.announce_group_mirroring(bot, accid, ch)) if (is_group and ch) else (lambda: None)
         base_url = database.get_config("base_url") or os.getenv("BASE_URL") or ""
         preview_url = f"{base_url.rstrip('/')}/c/{token}" if base_url else f"/c/{token}"
         links = (
@@ -504,6 +556,7 @@ def bg_channel_join_worker(bot, accid, admin_chat_id, url, chat_name, qr_info=No
 
         if joined:
             _backfill_channel(bot, accid, joined_chat_id, token)
+            mirror_notice()  # a group: its members are told that it is mirrored to the web
             dc_helpers._send(
                 bot, accid, admin_chat_id,
                 f"✅ Channel **{c_name}** has been joined and added as **unlisted** (ID: {ch_id}).\n\n"
@@ -521,6 +574,7 @@ def bg_channel_join_worker(bot, accid, admin_chat_id, url, chat_name, qr_info=No
         )
         if _wait_for_join(bot, accid, joined_chat_id, JOIN_BACKGROUND_WAIT, 15.0):
             _backfill_channel(bot, accid, joined_chat_id, token)
+            mirror_notice()
             dc_helpers._send(bot, accid, admin_chat_id, f"✅ Joined channel **{c_name}** (ID: {ch_id}). Recent posts are now on {preview_url}")
         else:
             config.logger.info(f"Channel join for chat {joined_chat_id} still pending after {JOIN_BACKGROUND_WAIT}s")

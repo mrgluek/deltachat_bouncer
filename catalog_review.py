@@ -40,6 +40,28 @@ _inflight_submitters: set[int] = set()
 
 # Securejoin link kinds a user may submit as a channel. Contact links are admin-only:
 # they lead to a person, not to a channel.
+GROUP_NOTICE = (
+    "ℹ️ **This group is now mirrored on the web:** {url}\n"
+    "Messages posted here from now on, with the senders' names and attachments, are shown on that page, "
+    "in its RSS feed and to Fediverse followers. Messages from before this notice are not copied.\n"
+    "To stop it, ask the bot admin (/dchannelweb{cid}off) or remove the bot from the group."
+)
+
+
+def announce_group_mirroring(bot, accid, channel: dict):
+    """Tell the members of a group that its messages are now mirrored to the public web."""
+    token = channel.get("token")
+    if not token:
+        return
+    dc_helpers._send(bot, accid, channel["chat_id"],
+                     GROUP_NOTICE.format(url=_preview_url(token), cid=channel.get("id", "<ID>")))
+
+
+def kind_is_group(kind: str) -> bool:
+    """Invite link kinds of groups (members write), as opposed to broadcast channels (the owner writes)."""
+    return "group" in (kind or "").lower()
+
+
 USER_CHANNEL_KINDS = (
     "askverifygroup", "askjoinbroadcast", "withdrawverifygroup", "withdrawjoinbroadcast",
     "reviveverifygroup", "revivejoinbroadcast",
@@ -299,17 +321,18 @@ def submit_channel(bot, accid, msg, url: str, qr_info: dict, chat_name: str):
         _inflight_submitters.add(msg.from_id)
 
     is_owner = is_link_owner(bot, accid, qr_info, msg.from_id)
+    is_group = kind_is_group(kind)
     dc_helpers._send(bot, accid, msg.chat_id,
                      f"⏳ Joining **{chat_name or 'channel'}** to check it. I will report back here.")
     threading.Thread(
         target=_channel_submission_worker,
-        args=(bot, accid, msg.chat_id, msg.from_id, submitter_text, addr, url, chat_name, qr_info, is_owner),
+        args=(bot, accid, msg.chat_id, msg.from_id, submitter_text, addr, url, chat_name, qr_info, is_owner, is_group),
         daemon=True,
     ).start()
 
 
 def _channel_submission_worker(bot, accid, reply_chat_id, submitter_id, submitter_text, addr,
-                               url, chat_name, qr_info, is_owner):
+                               url, chat_name, qr_info, is_owner, is_group=False):
     import channels  # channels imports this module
 
     try:
@@ -336,33 +359,46 @@ def _channel_submission_worker(bot, accid, reply_chat_id, submitter_id, submitte
         joined = channels._wait_for_join(bot, accid, joined_chat_id, channels.JOIN_QUICK_WAIT, 1.0)
         description = channels._channel_description(bot, accid, joined_chat_id, chat_type)
         token = database.add_catalog_channel(joined_chat_id, c_name, description, 0, url, is_public=0)
-        database.set_catalog_channel_submission(joined_chat_id, submitter_id, web_enabled=is_owner)
+        # A group is mirrored to the web only when the bot admin turns it on (/dchannelweb<ID>on), whoever
+        # sent the link: one member's link is not the group's consent. Nothing is read from it before that.
+        is_group = is_group or str(chat_type) == "Group"
+        web_on = bool(is_owner) and not is_group
+        database.set_catalog_channel_submission(joined_chat_id, submitter_id, web_enabled=web_on)
+        database.set_catalog_channel_is_group(joined_chat_id, is_group)
         item = database.get_catalog_channel_by_chat_id(joined_chat_id)
         database.log_catalog_submission(KIND_CHANNEL, item["id"], joined_chat_id, submitter_id, addr, c_name)
-        if joined:
+        if joined and not is_group:
             channels._backfill_channel(bot, accid, joined_chat_id, token)
 
         posts = database.get_channel_posts(joined_chat_id, limit=10)
         flags, notes = collect_red_flags([c_name, description] + [p.get("text") or "" for p in posts])
         age = contact_age_days(submitter_id)
-        auto = joined and should_auto_approve(age, flags)
+        # A group is never auto-approved: the admin decides, and the web mirror stays off until then
+        auto = joined and not is_group and should_auto_approve(age, flags)
 
+        if is_group:
+            owner_line = ("👥 Group: web preview, RSS and Fediverse stay OFF until you turn them on "
+                          "(members have not agreed to a public copy); nothing is read from the group before that")
+        elif is_owner:
+            owner_line = "👤 Owner: ✅ submitted by the channel owner (web preview on)"
+        else:
+            owner_line = "👤 Owner: ❌ not the owner — listed without web preview / RSS / Fediverse"
         extra = [
-            "👤 Owner: ✅ submitted by the channel owner (web preview on)" if is_owner
-            else "👤 Owner: ❌ not the owner — listed without web preview / RSS / Fediverse",
+            owner_line,
             f"📝 {len(posts)} recent post(s) cached" if joined
             else "⏳ Join not finished: the owner's device has not answered yet, no posts to check",
-            f"🌐 Review preview: {_preview_url(token)}",
-            f"🔗 {url}",
         ]
-        if not is_owner:
+        if not is_group:
+            extra.append(f"🌐 Review preview: {_preview_url(token)}")
+        extra.append(f"🔗 {url}")
+        if not web_on:
             extra.append(f"Enable web mirroring later: /dchannelweb{item['id']}on")
 
         if auto:
             database.set_catalog_channel_status(item["id"], "approved")
             database.decide_catalog_submission(KIND_CHANNEL, item["id"], "auto")
             web.routes.invalidate_channel_cache(chat_id=joined_chat_id, token=token)
-            dc_helpers._send(bot, accid, reply_chat_id, _approved_channel_text(item["id"], c_name, token, is_owner))
+            dc_helpers._send(bot, accid, reply_chat_id, _approved_channel_text(item["id"], c_name, token, web_on))
         else:
             dc_helpers._send(bot, accid, reply_chat_id,
                              f"📥 **{c_name}** was submitted to the catalog and waits for review by the bot admin. "
@@ -459,6 +495,9 @@ def set_web(bot, accid, catalog_id, enabled: bool) -> str:
         return "❌ Channel with this number was not found in the catalog."
     database.set_catalog_channel_web(catalog_id, enabled)
     web.routes.invalidate_channel_cache(chat_id=channel["chat_id"], token=channel.get("token"))
+    if enabled and channel.get("is_group") and channel.get("web_enabled") == 0:
+        # Mirroring starts now: the members are told in the group itself
+        announce_group_mirroring(bot, accid, channel)
     if enabled:
         return (f"🌐 Web preview, RSS and Fediverse mirroring are **on** for **{channel['name']}**: "
                 f"{_preview_url(channel.get('token'))}")

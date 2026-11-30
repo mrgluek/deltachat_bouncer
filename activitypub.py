@@ -549,7 +549,17 @@ _delivery_queue = None
 _http_session = None
 _web_loop = None
 _fetch_semaphore = None
-REMOTE_JSON_MAX_BYTES = 256 * 1024
+# Remote actor documents are small; a big limit times 1,024 cache entries was up to 256 MB (audit #5)
+REMOTE_JSON_MAX_BYTES = int(os.environ.get("AP_ACTOR_MAX_BYTES", str(64 * 1024)))
+# Delivery: inboxes are posted to AP_DELIVERY_CONCURRENCY at a time; connecting must take at most
+# AP_CONNECT_TIMEOUT seconds and a whole delivery AP_DELIVERY_TIMEOUT; an inbox that failed
+# AP_DROP_AFTER_FAILURES deliveries in a row loses its followers.
+AP_DELIVERY_CONCURRENCY = int(os.environ.get("AP_DELIVERY_CONCURRENCY", "10"))
+AP_CONNECT_TIMEOUT = float(os.environ.get("AP_CONNECT_TIMEOUT", "3"))
+AP_DELIVERY_TIMEOUT = float(os.environ.get("AP_DELIVERY_TIMEOUT", "10"))
+AP_DROP_AFTER_FAILURES = int(os.environ.get("AP_DROP_AFTER_FAILURES", "10"))
+# A key or actor fetch that failed is not repeated for this many seconds
+AP_FAILED_FETCH_TTL = int(os.environ.get("AP_FAILED_FETCH_TTL", "300"))
 DNS_TIMEOUT = 5
 _dns_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ap-dns")
 
@@ -601,7 +611,8 @@ async def init_delivery_worker(loop: asyncio.AbstractEventLoop):
     _web_loop = loop
     _delivery_queue = asyncio.Queue(maxsize=2000)
     _http_session = _aiohttp.ClientSession(
-        connector=_aiohttp.TCPConnector(resolver=PublicResolver(), use_dns_cache=False),
+        connector=_aiohttp.TCPConnector(resolver=PublicResolver(), use_dns_cache=False,
+                                        limit=max(20, AP_DELIVERY_CONCURRENCY * 4), limit_per_host=4),
         timeout=_aiohttp.ClientTimeout(total=15),
         headers={"User-Agent": f"BouncerBot/{VERSION} (+https://dc.gluek.info)"}
     )
@@ -639,38 +650,57 @@ async def _deliver_post(token: str, post_data: dict, base_url: str):
     body = json.dumps(activity, ensure_ascii=False).encode('utf-8')
     
     # Deduplicate: prefer shared_inbox
-    seen_inboxes = set()
-    for inbox_info in inboxes:
-        inbox_url = inbox_info.get('follower_shared_inbox') or inbox_info['follower_inbox']
-        if inbox_url in seen_inboxes:
-            continue
-        seen_inboxes.add(inbox_url)
-        try:
-            await deliver_to_inbox(inbox_url, body, priv_pem, key_id)
-        except Exception as e:
-            logger.warning(f"AP delivery failed to {inbox_url}: {e}")
+    targets = list(dict.fromkeys(
+        info.get('follower_shared_inbox') or info['follower_inbox'] for info in inboxes))
+
+    # Concurrent, at most AP_DELIVERY_CONCURRENCY at a time (a single slow inbox used to hold the
+    # whole loop, every other channel's delivery waiting behind it)
+    semaphore = asyncio.Semaphore(max(1, AP_DELIVERY_CONCURRENCY))
+
+    async def one(inbox_url):
+        async with semaphore:
+            try:
+                return inbox_url, (await deliver_to_inbox(inbox_url, body, priv_pem, key_id)) is not False
+            except Exception as e:
+                logger.warning(f"AP delivery failed to {inbox_url}: {e}")
+                return inbox_url, False
+
+    results = await asyncio.gather(*(one(url) for url in targets))
+    ok = [url for url, good in results if good]
+    failed = [url for url, good in results if not good]
+    try:
+        # One transaction for the whole post; followers of an inbox that keeps failing are dropped
+        dropped = await asyncio.to_thread(database.record_ap_delivery_results, ok, failed, AP_DROP_AFTER_FAILURES)
+        if dropped:
+            logger.info(f"AP: dropped {dropped} follower(s) of inboxes that failed {AP_DROP_AFTER_FAILURES} deliveries in a row")
+    except Exception as e:
+        logger.warning(f"AP: could not record delivery results: {e}")
 
 async def deliver_to_inbox(inbox_url: str, body: bytes, private_key_pem: str, key_id: str):
-    """Send signed HTTP POST to a single inbox."""
+    """Send signed HTTP POST to a single inbox. True if the inbox accepted it."""
     if _http_session is None:
-        return
+        return False
         
     safe, reason = is_safe_url(inbox_url)
     if not safe:
         logger.warning(f"Blocked delivery to unsafe inbox URL {inbox_url}: {reason}")
-        return
+        return False
         
     headers = sign_headers('POST', inbox_url, body, private_key_pem, key_id)
     headers['Content-Type'] = 'application/activity+json'
     try:
-        async with _http_session.post(inbox_url, data=body, headers=headers, allow_redirects=False) as resp:
+        timeout = _aiohttp.ClientTimeout(total=AP_DELIVERY_TIMEOUT, sock_connect=AP_CONNECT_TIMEOUT)
+        async with _http_session.post(inbox_url, data=body, headers=headers, allow_redirects=False,
+                                      timeout=timeout) as resp:
             if resp.status >= 400:
                 resp_text = (await resp.content.read(200)).decode("utf-8", errors="replace")
                 logger.warning(f"AP POST {inbox_url} returned {resp.status}: {resp_text[:200]}")
-            else:
-                logger.info(f"AP delivered to {inbox_url}: {resp.status}")
+                return False
+            logger.info(f"AP delivered to {inbox_url}: {resp.status}")
+            return True
     except Exception as e:
         logger.warning(f"AP POST {inbox_url} exception: {e}")
+        return False
 
 async def deliver_backfill_posts(token: str, target_inbox: str, base_url: str, limit: int = 10):
     """Deliver recent channel posts to a new follower's inbox in chronological order."""
@@ -920,11 +950,21 @@ def get_last_fetch_status(url: str) -> int | None:
     return hit[1] if hit else None
 
 
+_failed_fetches = TTLCache(max_entries=2048)  # actor url -> (expires_at,): a fetch that failed
+
+
 async def fetch_remote_actor(actor_id: str, use_cache: bool = True,
                              sign_as_token: str | None = None,
                              base_url: str | None = None) -> dict | None:
+    # A fetch that failed is not repeated for AP_FAILED_FETCH_TTL seconds: a forged signature naming a
+    # slow or dead host used to make two or three signed GETs every time it was sent
+    if use_cache and AP_FAILED_FETCH_TTL > 0 and _failed_fetches.get(actor_id):
+        return None
     async with _get_fetch_semaphore():
-        return await _fetch_remote_actor(actor_id, use_cache, sign_as_token, base_url)
+        data = await _fetch_remote_actor(actor_id, use_cache, sign_as_token, base_url)
+    if data is None and use_cache and AP_FAILED_FETCH_TTL > 0 and _http_session is not None:
+        _failed_fetches[actor_id] = (time.time() + AP_FAILED_FETCH_TTL,)
+    return data
 
 
 async def _fetch_remote_actor(actor_id: str, use_cache: bool = True,

@@ -457,6 +457,40 @@ def _get_active_channel(token):
     return channel if channel and not channel.get('is_deleted') else None
 
 
+def _fetch_channel_avatar(chat_id, avatar_cache_path):
+    """The channel's own picture into the avatar cache. True: stored; None: the channel has no
+    picture; False: it has one that could not be stored (default avatar, not remembered as a miss).
+    Only the chat's own picture is used: the profile picture of a member is not the channel's."""
+    rpc = state.dc_bot_instance.rpc
+    prof_img = None
+    # 1. get_basic_chat_info (supporting camelCase profileImage and snake_case profile_image)
+    try:
+        chat_info = rpc.get_basic_chat_info(state.dc_accid, chat_id)
+        if chat_info:
+            prof_img = (
+                chat_info.get("profileImage") or chat_info.get("profile_image")
+                if isinstance(chat_info, dict)
+                else (getattr(chat_info, "profile_image", None) or getattr(chat_info, "profileImage", None))
+            )
+    except Exception:
+        pass
+    # 2. get_full_chat_by_id
+    if not prof_img:
+        try:
+            full_chat = rpc.get_full_chat_by_id(state.dc_accid, chat_id)
+            if full_chat:
+                prof_img = (
+                    full_chat.get("profileImage") or full_chat.get("profile_image")
+                    if isinstance(full_chat, dict)
+                    else (getattr(full_chat, "profile_image", None) or getattr(full_chat, "profileImage", None))
+                )
+        except Exception:
+            pass
+    if prof_img and os.path.exists(prof_img):
+        return bool(channel_media.store_file(prof_img, avatar_cache_path))
+    return None
+
+
 @security.rate_limited("assets", max_requests=120, window_seconds=60)
 async def handle_channel_avatar(request):
     token = request.match_info.get('token')
@@ -468,57 +502,26 @@ async def handle_channel_avatar(request):
     if os.path.exists(avatar_cache_path):
         return web.FileResponse(avatar_cache_path, headers={'Cache-Control': 'public, max-age=3600', **security.channel_media_headers(avatar_cache_path)})
 
+    # A channel known to have no picture is not asked again for an hour (it used to cost three or four
+    # RPC calls on every page view). A picture set later arrives through sync_channel_profile, which
+    # writes the cache file checked above.
+    now = time.time()
+    if state._avatar_miss_cache.get(token, 0) > now:
+        return get_default_channel_avatar_response()
+
     if state.dc_bot_instance and state.dc_accid:
-        chat_id = channel.get('chat_id')
         try:
-            prof_img = None
-            # 1. Check get_basic_chat_info (supporting camelCase profileImage and snake_case profile_image)
-            try:
-                chat_info = state.dc_bot_instance.rpc.get_basic_chat_info(state.dc_accid, chat_id)
-                if chat_info:
-                    prof_img = (
-                        chat_info.get("profileImage") or chat_info.get("profile_image")
-                        if isinstance(chat_info, dict)
-                        else (getattr(chat_info, "profile_image", None) or getattr(chat_info, "profileImage", None))
-                    )
-            except Exception:
-                pass
-
-            # 2. Check get_full_chat_by_id
-            if not prof_img:
-                try:
-                    full_chat = state.dc_bot_instance.rpc.get_full_chat_by_id(state.dc_accid, chat_id)
-                    if full_chat:
-                        prof_img = (
-                            full_chat.get("profileImage") or full_chat.get("profile_image")
-                            if isinstance(full_chat, dict)
-                            else (getattr(full_chat, "profile_image", None) or getattr(full_chat, "profileImage", None))
-                        )
-                except Exception:
-                    pass
-
-            # 3. Check contacts in chat
-            if not prof_img:
-                try:
-                    contacts = state.dc_bot_instance.rpc.get_chat_contacts(state.dc_accid, chat_id)
-                    other_contacts = [c for c in contacts if c != 1]
-                    if other_contacts:
-                        contact = state.dc_bot_instance.rpc.get_contact(state.dc_accid, other_contacts[0])
-                        if contact:
-                            prof_img = (
-                                contact.get("profileImage") or contact.get("profile_image")
-                                if isinstance(contact, dict)
-                                else (getattr(contact, "profile_image", None) or getattr(contact, "profileImage", None))
-                            )
-                except Exception:
-                    pass
-
-            if prof_img and os.path.exists(prof_img):
-                if not channel_media.store_file(prof_img, avatar_cache_path):
-                    return get_default_channel_avatar_response()
-                return web.FileResponse(avatar_cache_path, headers={'Cache-Control': 'public, max-age=3600', **security.channel_media_headers(avatar_cache_path)})
+            # Blocking JSON-RPC calls and a file copy: not on the event loop
+            found = await asyncio.to_thread(_fetch_channel_avatar, channel.get('chat_id'), avatar_cache_path)
         except Exception as e:
             config.logger.debug(f"Failed to fetch avatar for channel {token}: {e}")
+            found = None
+        if found is True:
+            return web.FileResponse(avatar_cache_path, headers={'Cache-Control': 'public, max-age=3600', **security.channel_media_headers(avatar_cache_path)})
+        if found is None:  # no picture: remember it
+            if len(state._avatar_miss_cache) >= 1000:
+                state._avatar_miss_cache.clear()
+            state._avatar_miss_cache[token] = now + config.AVATAR_MISS_CACHE_SECONDS
 
     # For channels without an avatar, serve the default channel avatar SVG (NOT the bot's icon!)
     return get_default_channel_avatar_response()

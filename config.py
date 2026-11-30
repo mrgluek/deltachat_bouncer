@@ -5,6 +5,7 @@ durations, regexes). Mutable runtime state (locks, caches, the live bot
 instance) lives in state.py instead - see that module's docstring for the
 split rationale.
 """
+import functools
 import logging
 import mimetypes
 import os
@@ -12,6 +13,8 @@ import re
 import threading
 
 from deltabot_cli import BotCli
+
+import ratelimit
 
 for _ext, _mt in (
     ('.webp', 'image/webp'),
@@ -41,7 +44,7 @@ logger = logging.getLogger("bouncer_bot")
 if os.environ.get("CALL_DEBUG_LOG", "").strip().lower() not in ("1", "true", "yes", "on"):
     for _webrtc_logger in ("aioice", "aiortc"):
         logging.getLogger(_webrtc_logger).setLevel(logging.WARNING)
-VERSION = "2.57.2"
+VERSION = "2.58.0"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -92,6 +95,52 @@ def log_version_info(bot):
 
 dc_cli = BotCli("bouncer")
 
+# Per-sender command limit (ratelimit.py): COMMAND_BURST commands at once, then COMMAND_RATE_PER_MINUTE a
+# minute; 0 turns it off. Commands over the limit are ignored without an answer. The bot's admin is exempt.
+COMMAND_RATE_PER_MINUTE = float(os.environ.get("COMMAND_RATE_PER_MINUTE", "10"))
+COMMAND_BURST = float(os.environ.get("COMMAND_BURST", "10"))
+command_buckets = ratelimit.SenderBuckets(COMMAND_RATE_PER_MINUTE, COMMAND_BURST)
+
+_register_hook = dc_cli.on
+
+
+def _command_allowed(bot, accid, event) -> bool:
+    msg = getattr(event, "msg", None)
+    sender = getattr(msg, "from_id", None)
+    if not isinstance(sender, int) or sender <= 9 or sender == DC_CONTACT_ID_SELF:
+        return True
+    if command_buckets.allow(sender):
+        return True
+    try:  # only now, when the bucket is empty, is it worth asking whether this is the admin
+        import dc_helpers
+        if dc_helpers._is_dc_admin(bot, accid, sender):
+            return True
+    except Exception:
+        pass
+    logger.debug(f"Command from contact {sender} ignored: per-sender limit")
+    return False
+
+
+def _on_with_sender_limit(event_filter):
+    """dc_cli.on for commands: the handler runs only while the sender is inside the per-sender limit.
+    The decorated function is returned unchanged, so code and tests that call it directly are not limited."""
+    decorator = _register_hook(event_filter)
+    if not isinstance(getattr(event_filter, "command", None), str):
+        return decorator
+
+    def wrap(func):
+        @functools.wraps(func)
+        def limited(bot, accid, event, *args, **kwargs):
+            if _command_allowed(bot, accid, event):
+                return func(bot, accid, event, *args, **kwargs)
+            return None
+        decorator(limited)
+        return func
+    return wrap
+
+
+dc_cli.on = _on_with_sender_limit
+
 DC_CONTACT_ID_SELF = 1
 INACTIVITY_DAYS_THRESHOLD = 21
 INACTIVITY_SECONDS_THRESHOLD = INACTIVITY_DAYS_THRESHOLD * 24 * 3600
@@ -130,6 +179,7 @@ MAX_QUEUED_CMCALL = int(os.environ.get("MAX_QUEUED_CMCALL", "5"))
 # /ip lookups (ipinfo.io + RIPEstat): one global queue, one lookup per 15 s
 IP_LOOKUP_INTERVAL_SECONDS = 15.0
 IP_LOOKUP_CACHE_SECONDS = 3600   # same IP / prefix / AS is answered from cache for an hour
+QUEUE_MAX_PER_SENDER = int(os.environ.get("QUEUE_MAX_PER_SENDER", "2"))  # /ip, /dns, /whois: jobs one sender may have waiting or running
 IP_LOOKUP_MAX_QUEUE = 5          # more waiting lookups are refused instead of queued
 # Censys host lookups (CENSYS_API_TOKEN): a free account has 100 credits per 30 days,
 # 1 credit per lookup, shared with the web UI - the bot makes at most this many in 30 days.
@@ -153,6 +203,21 @@ WHOIS_CACHE_SECONDS = 3600
 # CMPing monitoring
 CMPING_MONITOR_INTERVAL = int(os.environ.get("CMPING_MONITOR_INTERVAL", "1800"))  # default 30 min
 
+# Shared caches and limits for commands that read whole member lists (/slap, @mention, /search,
+# /relays, /top, /chat<ID>). Everything here can be set in .env; see README.
+MEMBER_CACHE_SECONDS = int(os.environ.get("MEMBER_CACHE_SECONDS", "60"))            # member list of a chat
+ENC_INFO_CACHE_SECONDS = int(os.environ.get("ENC_INFO_CACHE_SECONDS", "600"))       # a contact's address list
+MEMBERSHIP_CACHE_SECONDS = int(os.environ.get("MEMBERSHIP_CACHE_SECONDS", "300"))   # who is in which monitored chat
+RPC_BATCH_SIZE = int(os.environ.get("RPC_BATCH_SIZE", "100"))                       # messages per get_messages call
+HEAVY_COMMAND_MAX_QUEUED = int(os.environ.get("HEAVY_COMMAND_MAX_QUEUED", "4"))     # workers waiting + running per command
+
+# ActivityPub followers (audit #5): at most this many per channel, and from one host per channel
+AP_MAX_FOLLOWERS_PER_CHANNEL = int(os.environ.get("AP_MAX_FOLLOWERS_PER_CHANNEL", "1000"))
+AP_MAX_FOLLOWERS_PER_HOST = int(os.environ.get("AP_MAX_FOLLOWERS_PER_HOST", "50"))
+# /api/v1/instance (Mastodon-compatible metadata) shows this address; empty (default) shows none
+INSTANCE_CONTACT_EMAIL = os.environ.get("INSTANCE_CONTACT_EMAIL", "").strip()
+AVATAR_MISS_CACHE_SECONDS = int(os.environ.get("AVATAR_MISS_CACHE_SECONDS", "3600"))  # a channel without picture is not asked again this long
+
 # Command cooldowns
 BOUNCE_COOLDOWN_SECONDS = 60   # 1 minute for general commands (/bounce, /top, /relays)
 SEARCH_COOLDOWN_SECONDS = 10   # 10 seconds for /search command
@@ -160,7 +225,20 @@ CMPING_COOLDOWN_SECONDS = 15   # 15 seconds for /cmping command
 SLAP_COOLDOWN_SECONDS = 15     # 15 seconds for /slap command
 STICKER_COOLDOWN_SECONDS = 5   # 5 seconds for /sticker commands
 STICKER_NOBG_COOLDOWN_SECONDS = 15 # 15 seconds for /stickernobg commands
+CMLIST_COOLDOWN_SECONDS = int(os.environ.get("CMLIST_COOLDOWN_SECONDS", "30"))  # /cmpinglist and /cmcallstatus, per chat
 CMCALL_COOLDOWN_SECONDS = 60   # 60 seconds for /cmcall (a call test takes ~30-60s)
+# /chat<ID> join requests for private groups: the request is posted into the group with the sender's text
+JOIN_REQUEST_COOLDOWN_SECONDS = int(os.environ.get("JOIN_REQUEST_COOLDOWN_SECONDS", "60"))  # per sender, any chat
+JOIN_REQUEST_OPEN_DAYS = float(os.environ.get("JOIN_REQUEST_OPEN_DAYS", "7"))   # an open request blocks a new one this long
+JOIN_REQUEST_MAX_TEXT = int(os.environ.get("JOIN_REQUEST_MAX_TEXT", "300"))     # characters of the sender's message
+JOIN_REQUEST_MAX_NAME = 60                                                      # characters of the sender's name
+# /newgroup (audit #8): caps per sender and for the whole bot over 24 hours, a minimum contact age (like
+# CATALOG_MIN_AGE_DAYS), and groups where the bot is still alone after NEWGROUP_UNUSED_HOURS are deleted.
+# The bot's admin is exempt from the caps and the age, and the admin's groups are never deleted.
+NEWGROUP_MAX_PER_DAY = int(os.environ.get("NEWGROUP_MAX_PER_DAY", "3"))
+NEWGROUP_MAX_PER_DAY_TOTAL = int(os.environ.get("NEWGROUP_MAX_PER_DAY_TOTAL", "30"))
+NEWGROUP_MIN_AGE_DAYS = float(os.environ.get("NEWGROUP_MIN_AGE_DAYS", "3"))
+NEWGROUP_UNUSED_HOURS = float(os.environ.get("NEWGROUP_UNUSED_HOURS", "24"))  # 0 keeps every group
 NEWGROUP_COOLDOWN_SECONDS = 60  # /newgroup: at most one new group per minute per sender
 FAQ_COOLDOWN_SECONDS = 30      # same FAQ topic (or the /faq list) at most once per 30s per chat
 FAQ_MAX_TAG_LENGTH = 100       # longer messages are never checked against FAQ topics

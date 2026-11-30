@@ -333,11 +333,14 @@ def cmcall_monitor_loop(bot, accid) -> None:
 # --------------------------------------------------------------------------
 
 
-def server_badge(server: str) -> str:
-    """Short call-health badge for /cmpinglist."""
-    if server in database.get_cmcall_skipped():
+def server_badge(server: str, skipped=None, infos=None) -> str:
+    """Short call-health badge for /cmpinglist. A caller listing many servers passes `skipped` and
+    `infos` (database.get_all_cmcall_servers) read once, instead of two queries per server."""
+    if skipped is None:
+        skipped = database.get_cmcall_skipped()
+    if server in skipped:
         return "📞⏭"
-    status = database.get_cmcall_server(server).get("status")
+    status = (database.get_cmcall_server(server) if infos is None else infos.get(server.strip().lower(), {})).get("status")
     if status == "n/a":
         return "📞➖ no TURN"
     return f"📞{STATUS_ICONS.get(status, '❓')}"
@@ -359,12 +362,12 @@ def format_result_line(row: dict) -> str:
 
 
 def format_status(servers: list[str], skipped: list[str], results: list[dict], server_filter: str = "",
-                  now=None) -> str:
+                  now=None, infos=None) -> str:
     now = time.time() if now is None else now
     lines = ["📞 **CMCall Monitor Status:**", ""]
     shown = [s for s in servers if not server_filter or server_filter in s]
     for s in shown:
-        info = database.get_cmcall_server(s)
+        info = database.get_cmcall_server(s) if infos is None else infos.get(s.strip().lower(), {})
         status = info.get("status")
         line = f"{STATUS_ICONS.get(status, '❓')} {s}: {status or 'not checked yet'}"
         if status in ("down", "degraded") and info.get("since"):
@@ -391,8 +394,12 @@ def format_status(servers: list[str], skipped: list[str], results: list[dict], s
 
 
 @config.dc_cli.on(events.NewMessage(command="/cmcallstatus"))
-def cmcallstatus_command(bot, accid, event):
+def cmcallstatus_command(bot, accid, event, skip_cooldown: bool = False):
     msg = event.msg
+    if not skip_cooldown and dc_helpers.command_on_cooldown(
+            bot, accid, msg, "cmcallstatus", state._chat_cmcallstatus_anti_spam, config.CMLIST_COOLDOWN_SECONDS,
+            cmcallstatus_command, bot, accid, event):
+        return
     server_filter = (event.payload or "").strip().lower()
     all_servers = list(dc_helpers._get_bot_domains(bot, accid))
     for d in database.get_all_cmping_monitors():
@@ -401,7 +408,8 @@ def cmcallstatus_command(bot, accid, event):
     skipped = [s for s in database.get_cmcall_skipped() if s in all_servers]
     servers = [s for s in all_servers if s not in skipped]
     results = [r for r in database.get_cmcall_results(limit=30) if r["src"] in servers and r["dst"] in servers]
-    dc_helpers._send(bot, accid, msg.chat_id, format_status(servers, skipped, results, server_filter))
+    infos = database.get_all_cmcall_servers()  # one query, not one per server
+    dc_helpers._send(bot, accid, msg.chat_id, format_status(servers, skipped, results, server_filter, infos=infos))
 
 
 def format_history(events_list: list[dict], now=None) -> str:
