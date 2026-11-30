@@ -373,7 +373,100 @@ class TestGroupMirroring(CatalogReviewTestBase):
         self.assertEqual(self.texts(602), [])       # the admin added this one themself
         self.assertEqual(len(self.admin_msgs), 1)
         self.assertIn("/dchannelweb", self.admin_msgs[0])
-        self.assertEqual(database.get_config("group_mirror_audit_done_v2"), "1")
+        self.assertEqual(database.get_config("group_mirror_audit_done_v3"), "1")
+
+
+class TestUpgradeDeletesPostsOfUnmirroredGroups(CatalogReviewTestBase):
+    """The one-time upgrade pass deletes the stored posts of groups whose mirroring is off, and only those."""
+
+    def setUp(self):
+        super().setUp()
+        self.types = {701: "Group", 702: "Group", 703: "InBroadcast", 704: "Group"}
+        self.bot.rpc.get_basic_chat_info.side_effect = lambda accid, chat_id: {"chat_type": self.types[chat_id], "name": "x"}
+        self.tokens = {}
+        for chat_id in self.types:
+            self.tokens[chat_id] = database.add_catalog_channel(chat_id, f"C{chat_id}", "", 0, f"https://l/{chat_id}", is_public=1)
+        with database._writer_transaction() as conn:
+            conn.execute("UPDATE catalog_channels SET web_enabled = 0 WHERE chat_id IN (701, 703)")  # off group, off broadcast
+        self.files = {}
+        for chat_id, token in self.tokens.items():
+            folder = os.path.join(state.CHANNEL_MEDIA_DIR, token)
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, f"{chat_id}_pic.png")
+            with open(path, "wb") as f:
+                f.write(b"x")
+            self.files[chat_id] = path
+            for k in range(3):
+                database.save_channel_post(chat_id=chat_id, msg_id=chat_id * 10 + k, from_name="n", text="t",
+                                           media_type="image" if k == 0 else None,
+                                           media_filename="pic.png" if k == 0 else None,
+                                           media_path=path if k == 0 else None, timestamp=1700000000 + k)
+
+    def run_pass(self):
+        with patch("channels.time.sleep"):
+            channels.mark_existing_mirrored_groups(self.bot, 1)
+
+    def posts(self, chat_id):
+        return len(database.get_channel_posts(chat_id, limit=50))
+
+    def test_posts_and_files_of_off_groups_are_deleted_and_nothing_else(self):
+        with self.assertLogs("bouncer_bot", level="INFO") as logs:
+            self.run_pass()
+        self.assertEqual(self.posts(701), 0)
+        self.assertFalse(os.path.exists(self.files[701]))
+        self.assertEqual(database.get_catalog_channel_by_chat_id(701)["is_group"], 1)  # the row stays, marked
+        for chat_id in (702, 703, 704):  # mirrored group, broadcast with mirroring off, mirrored group
+            self.assertEqual(self.posts(chat_id), 3, chat_id)
+            self.assertTrue(os.path.exists(self.files[chat_id]), chat_id)
+        self.assertEqual(database.get_catalog_channel_by_chat_id(703)["is_group"], 0)
+        line = [m for m in logs.output if "upgrade pass" in m]
+        self.assertEqual(len(line), 1)
+        self.assertIn("1 group(s)", line[0])
+        self.assertIn("3 stored post(s)", line[0])
+        self.assertNotIn("C701", line[0])
+
+    def test_second_run_deletes_nothing(self):
+        self.run_pass()
+        database.save_channel_post(chat_id=701, msg_id=7019, from_name="n", text="later", timestamp=1700001000)
+        self.run_pass()  # flag is set: not even a look
+        self.assertEqual(self.posts(701), 1)
+        self.assertEqual(self.posts(701), 1)
+
+    def test_unreadable_chat_type_deletes_nothing_and_is_retried(self):
+        def info(accid, chat_id):
+            if chat_id == 701:
+                raise RuntimeError("rpc down")
+            return {"chat_type": self.types[chat_id], "name": "x"}
+        self.bot.rpc.get_basic_chat_info.side_effect = info
+        self.run_pass()
+        self.assertEqual(self.posts(701), 3)
+        self.assertTrue(os.path.exists(self.files[701]))
+        self.assertEqual(database.get_catalog_channel_by_chat_id(701)["is_group"], 0)
+        self.assertNotEqual(database.get_config("group_mirror_audit_done_v3"), "1")
+        self.bot.rpc.get_basic_chat_info.side_effect = lambda accid, chat_id: {"chat_type": self.types[chat_id], "name": "x"}
+        self.run_pass()  # the next start
+        self.assertEqual(self.posts(701), 0)
+        self.assertEqual(database.get_config("group_mirror_audit_done_v3"), "1")
+
+    def test_turning_mirroring_off_later_does_not_delete_posts(self):
+        self.run_pass()
+        ch = database.get_catalog_channel_by_chat_id(702)
+        catalog_review.set_web(self.bot, 1, ch["id"], False)
+        self.assertEqual(self.posts(702), 3)
+
+    def test_deletion_is_one_transaction_not_a_query_per_post(self):
+        writes = []
+        real = database._writer_transaction
+        import contextlib
+
+        @contextlib.contextmanager
+        def counting():
+            writes.append(1)
+            with real() as conn:
+                yield conn
+        with patch.object(database, "_writer_transaction", counting):
+            deleted, paths = database.mark_groups_and_delete_their_posts([701])
+        self.assertEqual((deleted, len(paths), len(writes)), (3 , 1, 1))
 
 
 class TestChannelSubmissions(CatalogReviewTestBase):

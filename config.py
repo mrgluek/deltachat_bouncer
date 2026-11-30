@@ -233,11 +233,11 @@ JOIN_REQUEST_OPEN_DAYS = float(os.environ.get("JOIN_REQUEST_OPEN_DAYS", "7"))   
 JOIN_REQUEST_MAX_TEXT = int(os.environ.get("JOIN_REQUEST_MAX_TEXT", "300"))     # characters of the sender's message
 JOIN_REQUEST_MAX_NAME = 60                                                      # characters of the sender's name
 # /newgroup (audit #8): caps per sender and for the whole bot over 24 hours, a minimum contact age (like
-# CATALOG_MIN_AGE_DAYS), and groups where the bot is still alone after NEWGROUP_UNUSED_HOURS are deleted.
+# CATALOG_MIN_AGE_DAYS; 0 = off, the default), and groups where the bot is still alone after NEWGROUP_UNUSED_HOURS are deleted.
 # The bot's admin is exempt from the caps and the age, and the admin's groups are never deleted.
 NEWGROUP_MAX_PER_DAY = int(os.environ.get("NEWGROUP_MAX_PER_DAY", "3"))
 NEWGROUP_MAX_PER_DAY_TOTAL = int(os.environ.get("NEWGROUP_MAX_PER_DAY_TOTAL", "30"))
-NEWGROUP_MIN_AGE_DAYS = float(os.environ.get("NEWGROUP_MIN_AGE_DAYS", "3"))
+NEWGROUP_MIN_AGE_DAYS = float(os.environ.get("NEWGROUP_MIN_AGE_DAYS", "0"))
 NEWGROUP_UNUSED_HOURS = float(os.environ.get("NEWGROUP_UNUSED_HOURS", "24"))  # 0 keeps every group
 NEWGROUP_COOLDOWN_SECONDS = 60  # /newgroup: at most one new group per minute per sender
 FAQ_COOLDOWN_SECONDS = 30      # same FAQ topic (or the /faq list) at most once per 30s per chat

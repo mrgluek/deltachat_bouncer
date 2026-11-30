@@ -1519,6 +1519,31 @@ def hard_remove_catalog_channel(chat_id: int) -> bool:
         return cursor.rowcount > 0
 
 
+def mark_groups_and_delete_their_posts(chat_ids) -> tuple[int, list[str]]:
+    """For groups whose web mirroring is off (the upgrade pass of 2.58.0): mark them is_group and delete
+    every stored post, in ONE transaction, so that a crash leaves either both or neither (an unmarked
+    group is looked at again by the next start). Returns (posts deleted, media file paths of those posts);
+    the caller removes the files after the commit. Only rows that are web_enabled = 0 are touched."""
+    chat_ids = list(dict.fromkeys(chat_ids))
+    deleted, paths = 0, []
+    if not chat_ids:
+        return 0, []
+    with _writer_transaction() as conn:
+        for i in range(0, len(chat_ids), 400):
+            chunk = chat_ids[i:i + 400]
+            marks = ",".join("?" * len(chunk))
+            ok = [r[0] for r in conn.execute(
+                f"SELECT chat_id FROM catalog_channels WHERE web_enabled = 0 AND chat_id IN ({marks})", chunk)]
+            if not ok:
+                continue
+            marks = ",".join("?" * len(ok))
+            paths += [r[0] for r in conn.execute(
+                f"SELECT media_path FROM catalog_channel_posts WHERE media_path IS NOT NULL AND chat_id IN ({marks})", ok)]
+            deleted += conn.execute(f"DELETE FROM catalog_channel_posts WHERE chat_id IN ({marks})", ok).rowcount
+            conn.execute(f"UPDATE catalog_channels SET is_group = 1 WHERE chat_id IN ({marks})", ok)
+    return deleted, paths
+
+
 def get_all_catalog_channels(include_deleted: bool = False, public_only: bool = False, limit: int = 500,
                              web_only: bool = False) -> list[dict]:
     """public_only: listed in /dchannels (is_public = 1, which a pending submission never is).

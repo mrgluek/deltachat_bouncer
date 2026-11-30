@@ -545,11 +545,17 @@ class TestNewGroupLimits(unittest.TestCase):
         commands.newgroup_command(self.bot, 1, event)
         return self.sent[-1]
 
-    def test_new_contact_must_be_known_for_a_few_days(self):
-        self.assertIn("known for at least", self.newgroup(30))
-        self.bot.rpc.create_group_chat.assert_not_called()
-        database.ensure_contact_first_seen(31, time.time() - 10 * lk.DAY)
-        self.assertIn("created!", self.newgroup(31))
+    def test_brand_new_contact_may_create_a_group_by_default(self):
+        self.assertEqual(config.NEWGROUP_MIN_AGE_DAYS, 0)
+        self.assertIn("created!", self.newgroup(30))  # never seen before
+        self.bot.rpc.create_group_chat.assert_called_once()
+
+    def test_a_non_zero_age_still_refuses_a_young_contact(self):
+        with patch.object(config, "NEWGROUP_MIN_AGE_DAYS", 3):
+            self.assertIn("known for at least", self.newgroup(30))
+            self.bot.rpc.create_group_chat.assert_not_called()
+            database.ensure_contact_first_seen(31, time.time() - 10 * lk.DAY)
+            self.assertIn("created!", self.newgroup(31))
 
     def test_daily_cap_per_sender_and_in_total(self):
         for cid in range(30, 60):
