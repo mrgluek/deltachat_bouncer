@@ -2292,7 +2292,7 @@ class TestHelpPrivateReply(unittest.TestCase):
 
 
 class TestNewGroup(unittest.TestCase):
-    """/newgroup creates a group and replies with its join link; skipped where Ntfy Bot is a member."""
+    """/newgroup creates a group and replies with its join link; plain /newgroup is also handled where Ntfy Bot is a member."""
 
     def setUp(self):
         state._newgroup_anti_spam.clear()
@@ -2357,15 +2357,6 @@ class TestNewGroup(unittest.TestCase):
         commands.newgroup_command(mock_bot, 1, self._event(payload="Second"))
         self.assertEqual(mock_bot.rpc.create_group_chat.call_count, 2)
 
-    def test_ntfy_address_matching(self):
-        addrs = ["ntfydcbot", "other@example.org"]
-        self.assertTrue(dc_helpers.is_ntfy_bot_address("NtfyDCBot@chat.gluek.info", addrs))
-        self.assertTrue(dc_helpers.is_ntfy_bot_address("ntfydcbot@chatmail.uk", addrs))
-        self.assertTrue(dc_helpers.is_ntfy_bot_address("other@example.org", addrs))
-        self.assertFalse(dc_helpers.is_ntfy_bot_address("other@example.com", addrs))
-        self.assertFalse(dc_helpers.is_ntfy_bot_address("ntfydcbot2@chat.gluek.info", addrs))
-        self.assertFalse(dc_helpers.is_ntfy_bot_address("", addrs))
-
     def _parse(self, text, member_addrs):
         """Run the bot's command parser on text in a chat with the given member addresses."""
         mock_bot = MagicMock()
@@ -2394,9 +2385,10 @@ class TestNewGroup(unittest.TestCase):
         mock_bot._parse_command(1, event)
         return event
 
-    def test_parser_skips_when_ntfy_bot_in_chat(self):
+    def test_parser_keeps_with_ntfy_bot_in_chat(self):
         event = self._parse("/newgroup Delta Cats", ["alice@example.org", "ntfydcbot@chatmail.uk"])
-        self.assertEqual(event.command, "")
+        self.assertEqual(event.command, "/newgroup")
+        self.assertEqual(event.payload, "Delta Cats")
 
     def test_parser_keeps_without_ntfy_bot(self):
         event = self._parse("/newgroup Delta Cats", ["alice@example.org"])

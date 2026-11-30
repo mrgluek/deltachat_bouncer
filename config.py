@@ -41,22 +41,12 @@ logger = logging.getLogger("bouncer_bot")
 if os.environ.get("CALL_DEBUG_LOG", "").strip().lower() not in ("1", "true", "yes", "on"):
     for _webrtc_logger in ("aioice", "aiortc"):
         logging.getLogger(_webrtc_logger).setLevel(logging.WARNING)
-VERSION = "2.57.1"
+VERSION = "2.57.2"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
 CHANNEL_MEDIA_MAX_BYTES = 20 * 1024 * 1024
 CHANNEL_MEDIA_MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
-
-# Ntfy Bot has its own /newgroup. In a group where it is a member, the bouncer
-# leaves plain /newgroup to it so one command does not create two groups.
-# Entries are full addresses or local parts (a local part matches the bot on
-# every relay it uses, e.g. ntfydcbot@chat.gluek.info and ntfydcbot@chatmail.uk).
-NTFY_BOT_ADDRS = [
-    a.strip().lower()
-    for a in os.environ.get("NTFY_BOT_ADDRS", "ntfydcbot").split(",")
-    if a.strip()
-]
 
 DC_FALLBACK_PATTERN = re.compile(
     r'\s*\[(?:Image|Video|Voice|Audio|Document|File|Sticker|Gif)[ \-–]+[^\]]+\]',
