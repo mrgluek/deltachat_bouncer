@@ -665,6 +665,9 @@ def on_start(bot, args):
     t_backfill = threading.Thread(target=channels._backfill_existing_catalog_channels, args=(bot, accid), daemon=True)
     t_backfill.start()
 
+    t_groups = threading.Thread(target=channels.mark_existing_mirrored_groups, args=(bot, accid), daemon=True)
+    t_groups.start()
+
 
 if __name__ == "__main__":
     import sys

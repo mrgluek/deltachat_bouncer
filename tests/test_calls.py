@@ -246,6 +246,22 @@ class TestEchoCallLifecycle(unittest.TestCase):
     def incoming(msg_id=500):
         return Ev(msg_id=msg_id, chat_id=42, place_call_info="v=0", has_video=False)
 
+    def test_one_echo_call_per_contact(self):
+        """A caller who redials while the first call is running is declined, not given the second line."""
+        first = calls.EchoSession(1, 400, 42, 10, None)
+        self.manager.sessions[400] = first
+        ended = []
+        self.bot.rpc.end_call.side_effect = lambda accid, msg_id: ended.append(msg_id)
+        self.manager._answer_safe(1, self.incoming(500))
+        self.assertEqual(ended, [500])
+        self.assertEqual(self.peers, [])
+        self.assertEqual(list(self.manager.sessions), [400])
+        self.assertFalse(first.finished)
+        # another contact still gets the free line
+        self.bot.rpc.get_message.return_value = SimpleNamespace(from_id=11)
+        self.manager._answer_safe(1, self.incoming(501))
+        self.assertEqual(len(self.peers), 1)
+
     def test_simultaneous_calls_reserve_before_network_work(self):
         total = 8
         entered = []
@@ -270,6 +286,8 @@ class TestEchoCallLifecycle(unittest.TestCase):
 
         self.bot.rpc.ice_servers.side_effect = ice_servers
         self.bot.rpc.end_call.side_effect = end_call
+        # eight different callers: one contact may only hold one echo call
+        self.bot.rpc.get_message.side_effect = lambda accid, msg_id: SimpleNamespace(from_id=msg_id)
         threads = [threading.Thread(target=self.manager._answer_safe,
                                     args=(1, self.incoming(500 + i))) for i in range(total)]
         try:

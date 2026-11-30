@@ -12,6 +12,7 @@ import time
 
 from deltachat2 import MsgData
 
+import config
 import database
 from netutil import is_public_ip
 import dc_fingerprint
@@ -20,7 +21,7 @@ from config import logger
 from outbox import outbox, PRIO_ALERT, PRIO_REPLY, PRIO_LOW  # noqa: F401  (priorities for callers)
 
 
-def _start_command_worker(bot, accid, msg, command, limit, target, args):
+def _start_command_worker(bot, accid, msg, command, limit, target, args, react=True):
     """Reserve running + waiting capacity before creating a command thread."""
     with state._command_queue_lock:
         full = state._command_pending.get(command, 0) >= limit
@@ -41,11 +42,239 @@ def _start_command_worker(bot, accid, msg, command, limit, target, args):
             release()
 
     try:
-        _react(bot, accid, msg.id, "⏳")
+        if react:
+            _react(bot, accid, msg.id, "⏳")
         threading.Thread(target=run, args=args, daemon=True).start()
     except BaseException:
         release()
         raise
+
+
+# ── Shared reads: batched RPC and short-lived caches ──
+# Several commands used to read a member list with one get_contact (and one
+# get_contact_encryption_info) per member, on the event thread. The helpers below fetch contacts and
+# messages in one call per batch (get_contacts_by_ids / get_messages; a per-item fallback keeps working
+# if the core lacks them) and keep the member list for MEMBER_CACHE_SECONDS. Cache entries remember the
+# rpc object they came from, so a different bot instance (tests) never sees them.
+
+_cache_lock = threading.Lock()
+_member_cache: dict = {}
+_enc_info_cache: dict = {}
+_membership_cache: dict = {}
+_CACHE_MAX = 4096
+
+
+def clear_read_caches():
+    with _cache_lock:
+        _member_cache.clear()
+        _enc_info_cache.clear()
+        _membership_cache.clear()
+        _fp_cache.clear()
+
+
+def _cache_get(cache, key, rpc, ttl):
+    with _cache_lock:
+        entry = cache.get(key)
+    if entry and entry[1] is rpc and time.time() - entry[0] < ttl:
+        return entry[2]
+    return None
+
+
+def _cache_put(cache, key, rpc, value):
+    now = time.time()
+    with _cache_lock:
+        if len(cache) >= _CACHE_MAX:
+            for k in sorted(cache, key=lambda k: cache[k][0])[:_CACHE_MAX // 4]:
+                cache.pop(k, None)
+        cache[key] = (now, rpc, value)
+
+
+_fallback_warned: set = set()
+
+
+def _warn_fallback_once(method, error):
+    """The first fallback per process and method is logged at WARNING: a core that always falls back to
+    one call per item would otherwise only show in the load."""
+    if method in _fallback_warned:
+        logger.debug(f"{method} unavailable, reading one by one: {error}")
+        return
+    _fallback_warned.add(method)
+    logger.warning(f"{method} failed ({error}); reading one by one from now on when it fails "
+                   f"(this is logged once per process)")
+
+
+def get_contacts_map(bot, accid, ids) -> dict:
+    """{contact_id: contact} in one get_contacts_by_ids call; ids it did not return are read one by one."""
+    ids = list(dict.fromkeys(ids))
+    out = {}
+    if not ids:
+        return out
+    try:
+        res = bot.rpc.get_contacts_by_ids(accid, ids)
+        if isinstance(res, dict):
+            for key, value in res.items():
+                try:
+                    if isinstance(value, dict) and "address" in value:
+                        out[int(key)] = value
+                except (TypeError, ValueError):
+                    continue
+    except Exception as e:
+        _warn_fallback_once("get_contacts_by_ids", e)
+    if not out:
+        _warn_fallback_once("get_contacts_by_ids", "no usable result")
+    for cid in ids:
+        if cid not in out:
+            try:
+                out[cid] = bot.rpc.get_contact(accid, cid)
+            except Exception:
+                continue
+    return out
+
+
+def get_messages_map(bot, accid, ids) -> dict:
+    """{message_id: message} in one get_messages call; ids it did not return are read one by one."""
+    ids = list(dict.fromkeys(ids))
+    out = {}
+    if not ids:
+        return out
+    try:
+        res = bot.rpc.get_messages(accid, ids)
+        if isinstance(res, dict):
+            for key, value in res.items():
+                try:
+                    if isinstance(value, dict) and value.get("kind", "message") == "message" and "from_id" in value:
+                        out[int(key)] = value
+                except (TypeError, ValueError):
+                    continue
+    except Exception as e:
+        _warn_fallback_once("get_messages", e)
+    if not out:
+        _warn_fallback_once("get_messages", "no usable result")
+    for mid in ids:
+        if mid not in out:
+            try:
+                out[mid] = bot.rpc.get_message(accid, mid)
+            except Exception:
+                continue
+    return out
+
+
+def iter_recent_messages(bot, accid, chat_id, limit, before_msg_id=None, chunk=None):
+    """Yield (msg_id, message) newest first, at most `limit` messages (None: all), read `chunk` at a time."""
+    chunk = chunk or config.RPC_BATCH_SIZE
+    msg_ids = bot.rpc.get_message_ids(accid, chat_id, False, False)
+    ids = [m for m in (msg_ids[-limit:] if limit else msg_ids) if before_msg_id is None or m < before_msg_id]
+    ids.reverse()
+    for i in range(0, len(ids), chunk):
+        part = ids[i:i + chunk]
+        loaded = get_messages_map(bot, accid, part)
+        for mid in part:
+            if mid in loaded:
+                yield mid, loaded[mid]
+
+
+def get_chat_members(bot, accid, chat_id, include_self=True) -> list | None:
+    """Members as [(contact_id, contact)] (the bot included unless include_self is False, other special
+    ids left out), cached for MEMBER_CACHE_SECONDS. None when the member list cannot be read."""
+    ttl = config.MEMBER_CACHE_SECONDS
+    key = (accid, chat_id, include_self)
+    cached = _cache_get(_member_cache, key, bot.rpc, ttl)
+    if cached is not None:
+        return cached
+    try:
+        member_ids = bot.rpc.get_chat_contacts(accid, chat_id)
+    except Exception as e:
+        logger.error(f"Failed to get chat contacts for chat {chat_id}: {e}")
+        return None
+    wanted = [cid for cid in member_ids if cid > 9 or (include_self and cid == config.DC_CONTACT_ID_SELF)]
+    contacts = get_contacts_map(bot, accid, wanted)
+    members = [(cid, contacts[cid]) for cid in wanted if cid in contacts]
+    _cache_put(_member_cache, key, bot.rpc, members)
+    return members
+
+
+def get_chat_member_ids(bot, accid, chat_id):
+    """Member ids of a chat, cached for MEMBER_CACHE_SECONDS (None if unreadable)."""
+    key = (accid, chat_id, "ids")
+    cached = _cache_get(_member_cache, key, bot.rpc, config.MEMBER_CACHE_SECONDS)
+    if cached is not None:
+        return cached
+    try:
+        ids = set(bot.rpc.get_chat_contacts(accid, chat_id))
+    except Exception as e:
+        logger.error(f"Failed to get chat contacts for chat {chat_id}: {e}")
+        return None
+    _cache_put(_member_cache, key, bot.rpc, ids)
+    return ids
+
+
+def contact_attr(contact, name, default=None):
+    if isinstance(contact, dict):
+        return contact.get(name, default)
+    return getattr(contact, name, default)
+
+
+def get_contact_enc_info(bot, accid, contact_id) -> str:
+    """get_contact_encryption_info (it lists every address of the contact), cached for
+    ENC_INFO_CACHE_SECONDS. Errors give "" and are not cached."""
+    key = (accid, contact_id)
+    cached = _cache_get(_enc_info_cache, key, bot.rpc, config.ENC_INFO_CACHE_SECONDS)
+    if cached is not None:
+        return cached
+    try:
+        info = bot.rpc.get_contact_encryption_info(accid, contact_id) or ""
+    except Exception:
+        return ""
+    if not isinstance(info, str):
+        return ""
+    _cache_put(_enc_info_cache, key, bot.rpc, info)
+    return info
+
+
+def find_last_message_from(bot, accid, chat_id, contact_id, before_msg_id=None, limit=500):
+    """Id of contact_id's latest non-info message before before_msg_id among the last `limit`, or None.
+    Messages are read in batches, newest first, and the scan stops at the first hit."""
+    try:
+        for mid, m in iter_recent_messages(bot, accid, chat_id, limit, before_msg_id):
+            if contact_attr(m, "from_id") == contact_id and not contact_attr(m, "is_info", False):
+                return mid
+    except Exception as e:
+        logger.error(f"Failed to scan messages in chat {chat_id}: {e}")
+    return None
+
+
+def run_heavy(bot, accid, msg, command, target, *args):
+    """Run a command that reads many members or messages off the event thread (like /cmping), with a
+    bounded number of workers per command. The tests set BOUNCER_HEAVY_INLINE=1 to run it in place."""
+    if os.environ.get("BOUNCER_HEAVY_INLINE") == "1":
+        target(*args)
+        return
+    _start_command_worker(bot, accid, msg, command, config.HEAVY_COMMAND_MAX_QUEUED, target, args, react=False)
+
+
+def acquire_sender_slot(queue: str, sender: int) -> bool:
+    """Reserve one of the config.QUEUE_MAX_PER_SENDER places a sender may hold in a shared queue
+    (/ip, /dns, /whois): one account used to be able to fill the whole queue. False when none is free."""
+    limit = config.QUEUE_MAX_PER_SENDER
+    if limit <= 0 or not isinstance(sender, int):
+        return True
+    with state._command_queue_lock:
+        held = state._sender_pending.get((queue, sender), 0)
+        if held >= limit:
+            return False
+        state._sender_pending[(queue, sender)] = held + 1
+    return True
+
+
+def release_sender_slot(queue: str, sender) -> None:
+    if config.QUEUE_MAX_PER_SENDER <= 0 or not isinstance(sender, int):
+        return
+    with state._command_queue_lock:
+        held = state._sender_pending.get((queue, sender), 0) - 1
+        if held > 0:
+            state._sender_pending[(queue, sender)] = held
+        else:
+            state._sender_pending.pop((queue, sender), None)
 
 
 def _relay_domain_valid(host):
@@ -107,12 +336,15 @@ def _prune_anti_spam_dicts():
         state._chat_top_anti_spam,
         state._chat_invite_anti_spam,
         state._newgroup_anti_spam,
+        state._join_request_anti_spam,
         state._chat_relays_anti_spam,
         state._chat_search_anti_spam,
         state._chat_cmping_anti_spam,
         state._virus_anti_spam,
         state._virus_cooldown_notified,
         state._chat_cmcall_anti_spam,
+        state._chat_cmpinglist_anti_spam,
+        state._chat_cmcallstatus_anti_spam,
         state._chat_slap_anti_spam,
         state._mention_anti_spam,
         state._chat_sticker_anti_spam,
@@ -185,9 +417,24 @@ def _get_contact_age_indicator(contact_id: int, is_multi_chat: bool = False) -> 
 
 # ── Admin helpers ──
 
+_fp_cache: dict = {}
+_FP_CACHE_SECONDS = 3600
+
+
 def _get_contact_fingerprint(bot, accid, contact_id, contact=None):
-    """The contact's key fingerprint, or None; see dc_fingerprint. `contact` is unused, kept for callers."""
-    return dc_fingerprint.get_contact_fingerprint(bot.rpc, accid, contact_id)
+    """The contact's key fingerprint, or None; see dc_fingerprint. `contact` is unused, kept for callers.
+
+    A found fingerprint is kept for an hour (a contact id belongs to one key; the autokick and ban
+    passes ask for the same contacts again and again, and each ask is a get_contact_encryption_info
+    in the core). A missing one is not cached."""
+    key = (accid, contact_id)
+    cached = _cache_get(_fp_cache, key, bot.rpc, _FP_CACHE_SECONDS)
+    if cached is not None:
+        return cached
+    fp = dc_fingerprint.get_contact_fingerprint(bot.rpc, accid, contact_id)
+    if fp:
+        _cache_put(_fp_cache, key, bot.rpc, fp)
+    return fp
 
 
 def admin_key_contact_id(bot, accid):
@@ -233,21 +480,19 @@ _legacy_admin_warned = False
 def _is_dc_admin(bot, accid, contact_id, contact=None):
     """Check if the given contact is the bot administrator (by email or fingerprint)."""
     try:
-        if not contact:
-            try:
-                contact = bot.rpc.get_contact(accid, contact_id)
-            except Exception:
-                pass
-
-        if not contact:
-            return False
-
         # Safety check: bot itself is never the admin
         if contact_id == 1:
             return False
 
-        # 1. Check fingerprint (strongest)
+        # 1. Check fingerprint (strongest). It needs no contact record: the fingerprint (cached) decides.
         admin_fp = database.get_admin_fingerprint()
+        if not admin_fp and not contact:
+            try:
+                contact = bot.rpc.get_contact(accid, contact_id)
+            except Exception:
+                pass
+        if not admin_fp and not contact:
+            return False
         if admin_fp:
             c_fp = _get_contact_fingerprint(bot, accid, contact_id, contact=contact)
             if logger.isEnabledFor(logging.DEBUG):
@@ -278,14 +523,22 @@ def _is_dc_admin(bot, accid, contact_id, contact=None):
     return False
 
 
-def _is_contact_autokick_ignored(bot, accid, contact_id, contact=None) -> bool:
-    """Check if the contact's cryptographic fingerprint is in the autokick ignore list."""
+def _is_contact_autokick_ignored(bot, accid, contact_id, contact=None, ignored_fps=None) -> bool:
+    """Check if the contact's cryptographic fingerprint is in the autokick ignore list.
+    ignored_fps: the list already read (a set), so a pass over many members makes no query per member."""
+    if ignored_fps is not None and not ignored_fps:
+        return False  # nothing is ignored: no fingerprint to look up
     try:
         c_fp = _get_contact_fingerprint(bot, accid, contact_id, contact=contact)
         if c_fp:
             for fp in c_fp.upper().split(','):
                 clean = fp.strip()
-                if clean and database.is_fingerprint_autokick_ignored(clean):
+                if not clean:
+                    continue
+                if ignored_fps is not None:
+                    if clean in ignored_fps:
+                        return True
+                elif database.is_fingerprint_autokick_ignored(clean):
                     return True
     except Exception as e:
         logger.error(f"Error checking autokick ignore for contact {contact_id}: {e}")
@@ -433,6 +686,21 @@ def _react_or_send(bot, accid, chat_id, msg_id, icon, text, fallback_text, reply
     outbox.submit(job, priority=priority, key=("reaction", msg_id), label=f"reaction {icon} on {msg_id}")
 
 
+def command_on_cooldown(bot, accid, msg, command_key, spam_dict, seconds, handler_fn, *args) -> bool:
+    """The usual per-chat cooldown (admins exempt): True when the command was put off to run once
+    the cooldown is over (handler_fn is then called again with skip_cooldown=True), else the cooldown
+    is started and False is returned."""
+    now = time.time()
+    if not _is_dc_admin(bot, accid, msg.from_id):
+        diff = now - spam_dict.get(msg.chat_id, 0)
+        if diff < seconds:
+            _queue_delayed_command(bot, accid, msg, command_key, max(1, int(seconds - diff)), handler_fn,
+                                   *args, skip_cooldown=True)
+            return True
+    spam_dict[msg.chat_id] = now
+    return False
+
+
 def _queue_delayed_command(bot, accid, msg, command_key: str, remaining_sec: float, handler_fn, *args, **kwargs) -> bool:
     """React with ⏳ and queue the command to execute once remaining_sec expires.
     When execution finishes, changes reaction to ☑️ on all queued messages.
@@ -527,17 +795,26 @@ def is_bot_address(address: str, bot_addrs) -> bool:
     return any(a == addr or ("@" not in a and a == local_part) for a in bot_addrs)
 
 
-def get_user_chat_count(bot, accid, contact_id):
-    monitored_chats = database.get_all_monitored_chats()
-    count = 0
-    for chat_id in monitored_chats:
+def _membership_map(bot, accid) -> dict:
+    """{contact_id: number of monitored chats they are in}: one get_chat_contacts per monitored chat,
+    read at most once per MEMBERSHIP_CACHE_SECONDS (it used to be read for every /chat<ID> request and
+    every welcome greeting)."""
+    cached = _cache_get(_membership_cache, accid, bot.rpc, config.MEMBERSHIP_CACHE_SECONDS)
+    if cached is not None:
+        return cached
+    counts: dict = {}
+    for chat_id in database.get_all_monitored_chats():
         try:
-            contacts = bot.rpc.get_chat_contacts(accid, chat_id)
-            if contact_id in contacts:
-                count += 1
+            for cid in set(bot.rpc.get_chat_contacts(accid, chat_id)):
+                counts[cid] = counts.get(cid, 0) + 1
         except Exception:
             continue
-    return count
+    _cache_put(_membership_cache, accid, bot.rpc, counts)
+    return counts
+
+
+def get_user_chat_count(bot, accid, contact_id):
+    return _membership_map(bot, accid).get(contact_id, 0)
 
 
 def _extract_first_url(text: str) -> str | None:

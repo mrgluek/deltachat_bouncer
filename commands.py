@@ -97,22 +97,14 @@ def bounce_command(bot, accid, event, skip_cooldown: bool = False):
                 config.logger.error(f"Failed to get contact for quote target {target_contact_id}: {e}")
         else:
             clean_query = query.lstrip('@').lower()
-            try:
-                chat_contacts = bot.rpc.get_chat_contacts(accid, msg.chat_id)
-            except Exception as e:
-                config.logger.error(f"Failed to get chat contacts: {e}")
-                chat_contacts = []
-
-            for contact_id in chat_contacts:
-                if contact_id <= 9 or contact_id == config.DC_CONTACT_ID_SELF:
-                    continue
+            # Cached member list, contacts fetched in one batch (not one get_contact per member)
+            for contact_id, contact in dc_helpers.get_chat_members(bot, accid, msg.chat_id, include_self=False) or []:
                 try:
-                    contact = bot.rpc.get_contact(accid, contact_id)
                     contact_name = (contact.name or "").lower()
                     contact_display = (contact.display_name or "").lower()
                     contact_address = (contact.address or "").lower()
                     contact_id_str = str(contact_id)
-                    
+
                     if (clean_query == contact_id_str or
                         clean_query in contact_name or
                         clean_query in contact_display or
@@ -214,6 +206,9 @@ def bounce_command(bot, accid, event, skip_cooldown: bool = False):
         else:
             dc_helpers._send(bot, accid, msg.chat_id, "✅ All users are active or this is not a group chat.")
 
+SLAP_SCAN_LIMIT = 1000  # how many recent messages /slap searches for the target
+
+
 @config.dc_cli.on(events.NewMessage(command="/slap"))
 def slap_command(bot, accid, event, skip_cooldown: bool = False):
     msg = event.msg
@@ -227,8 +222,14 @@ def slap_command(bot, accid, event, skip_cooldown: bool = False):
             return
 
     state._chat_slap_anti_spam[msg.chat_id] = now
+    # The member and message reads below are many RPC calls in a big group: off the event thread
+    dc_helpers.run_heavy(bot, accid, msg, "slap", _slap_work, bot, accid, event, now)
+
+
+def _slap_work(bot, accid, event, now):
+    msg = event.msg
     query = event.payload.strip() if event.payload else ""
-    
+
     # Check if this is a reply to another message
     target_contact_id = None
     target_msg_id = None
@@ -258,37 +259,36 @@ def slap_command(bot, accid, event, skip_cooldown: bool = False):
 
     if not matched_contact and query:
         clean_query = query.lstrip('@').lower()
-        try:
-            msg_ids = bot.rpc.get_message_ids(accid, msg.chat_id, False, False)
-        except Exception as e:
-            config.logger.error(f"Failed to get message IDs for chat {msg.chat_id}: {e}")
+        # Members first (one cached read of the member list), then the latest message of one of the
+        # matching members, read in batches: it used to be two RPC calls per message of the last 1,000
+        members = dc_helpers.get_chat_members(bot, accid, msg.chat_id)
+        if members is None:
             dc_helpers._send(bot, accid, msg.chat_id, "❌ Failed to retrieve messages in this chat.")
             return
-
-        for msg_id in reversed(msg_ids[-1000:]):
-            try:
-                m = bot.rpc.get_message(accid, msg_id)
-                if m.from_id <= 9 and m.from_id != config.DC_CONTACT_ID_SELF:
-                    continue
-                
-                contact = bot.rpc.get_contact(accid, m.from_id)
-                contact_name = (contact.name or "").lower()
-                contact_display = (contact.display_name or "").lower()
-                contact_address = (contact.address or "").lower()
-                contact_id_str = str(m.from_id)
-
-                if (clean_query == contact_id_str or
-                    clean_query in contact_name or
-                    clean_query in contact_display or
-                    clean_query in contact_address.split('@')[0] or
-                    clean_query in contact_address):
-                    
-                    found_msg_id = msg_id
-                    matched_contact = contact
-                    break
-            except Exception as e:
-                config.logger.error(f"Error checking message {msg_id} in /slap: {e}")
+        matches = {}
+        for contact_id, contact in members:
+            if contact_id <= 9 and contact_id != config.DC_CONTACT_ID_SELF:
                 continue
+            contact_name = (contact.name or "").lower()
+            contact_display = (contact.display_name or "").lower()
+            contact_address = (contact.address or "").lower()
+            if (clean_query == str(contact_id) or
+                clean_query in contact_name or
+                clean_query in contact_display or
+                clean_query in contact_address.split('@')[0] or
+                clean_query in contact_address):
+                matches[contact_id] = contact
+        if matches:
+            try:
+                for mid, m in dc_helpers.iter_recent_messages(bot, accid, msg.chat_id, SLAP_SCAN_LIMIT):
+                    if dc_helpers.contact_attr(m, "from_id") in matches:
+                        found_msg_id = mid
+                        matched_contact = matches[dc_helpers.contact_attr(m, "from_id")]
+                        break
+            except Exception as e:
+                config.logger.error(f"Failed to scan messages in chat {msg.chat_id} for /slap: {e}")
+                dc_helpers._send(bot, accid, msg.chat_id, "❌ Failed to retrieve messages in this chat.")
+                return
 
     try:
         sender_contact = bot.rpc.get_contact(accid, msg.from_id)
@@ -442,6 +442,11 @@ def search_command(bot, accid, event, skip_cooldown: bool = False):
     if not global_search:
         state._chat_search_anti_spam[msg.chat_id] = now
 
+    # Reading every member's addresses is many RPC calls: off the event thread
+    dc_helpers.run_heavy(bot, accid, msg, "search", _search_work, bot, accid, msg, now, global_search, queries, self_addr)
+
+
+def _search_work(bot, accid, msg, now, global_search, queries, self_addr):
     # Gather list of chats to search in
     group_chats = []
     GROUP_TYPES = {"Group", "Mailinglist", "OutBroadcast", "InBroadcast"}
@@ -477,13 +482,12 @@ def search_command(bot, accid, event, skip_cooldown: bool = False):
     found_users_map = {}
     
     for chat_id, chat_name in group_chats:
-        try:
-            contacts = bot.rpc.get_chat_contacts(accid, chat_id)
-        except Exception as e:
-            config.logger.error(f"Failed to get chat contacts for chat {chat_id}: {e}")
+        # One cached member read per chat (contacts fetched in one batch), not one get_contact per member
+        members = dc_helpers.get_chat_members(bot, accid, chat_id, include_self=False)
+        if members is None:
             continue
 
-        for contact_id in contacts:
+        for contact_id, member_contact in members:
             if contact_id == config.DC_CONTACT_ID_SELF:
                 continue
             
@@ -494,7 +498,7 @@ def search_command(bot, accid, event, skip_cooldown: bool = False):
                 continue
 
             try:
-                contact = bot.rpc.get_contact(accid, contact_id)
+                contact = member_contact
                 if contact.address and contact.address.lower() == "deltachat@system.local":
                     continue # Ignore system contact
 
@@ -505,7 +509,7 @@ def search_command(bot, accid, event, skip_cooldown: bool = False):
                 # Get all addresses associated with this contact from various sources
                 all_addresses = {primary_addr.lower().strip()} if primary_addr else set()
                 try:
-                    enc_info = bot.rpc.get_contact_encryption_info(accid, contact_id)
+                    enc_info = dc_helpers.get_contact_enc_info(bot, accid, contact_id)
                     if enc_info:
                         emails = re.findall(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+', enc_info)
                         for e in emails:
@@ -837,6 +841,26 @@ def invite_command(bot, accid, event, skip_cooldown: bool = False):
         config.logger.error(f"Failed to generate invite: {e}")
         dc_helpers._send(bot, accid, msg.chat_id, "❌ Failed to generate invite link. Please try again later.")
 
+def _newgroup_refusal(sender_id: int, now: float) -> str | None:
+    """Why this sender may not create a group now (age, daily caps), or None."""
+    first_seen = database.get_contact_first_seen(sender_id)
+    if first_seen is None:
+        database.ensure_contact_first_seen(sender_id, now)
+        age_days = 0.0
+    else:
+        age_days = max(0.0, (now - first_seen) / 86400)
+    if age_days < config.NEWGROUP_MIN_AGE_DAYS:
+        wait_days = max(1, int(config.NEWGROUP_MIN_AGE_DAYS - age_days + 0.999))
+        return (f"⏳ Groups can be created by contacts I have known for at least {config.NEWGROUP_MIN_AGE_DAYS:g} "
+                f"days. Please try again in {wait_days} day(s).")
+    since = now - 86400
+    if config.NEWGROUP_MAX_PER_DAY > 0 and database.count_created_groups(since, sender_id) >= config.NEWGROUP_MAX_PER_DAY:
+        return f"⏳ You can create at most {config.NEWGROUP_MAX_PER_DAY} groups a day. Please try again tomorrow."
+    if config.NEWGROUP_MAX_PER_DAY_TOTAL > 0 and database.count_created_groups(since) >= config.NEWGROUP_MAX_PER_DAY_TOTAL:
+        return "⏳ Too many groups were created today. Please try again tomorrow."
+    return None
+
+
 @config.dc_cli.on(events.NewMessage(command="/newgroup"))
 def newgroup_command(bot, accid, event):
     """Create a new group with the bot in it and reply with its join link.
@@ -851,11 +875,16 @@ def newgroup_command(bot, accid, event):
     # bot create many groups, and they could just switch chats. Admins are exempt.
     # No delayed queue like /invite: creating a group a minute later is not what anyone wants.
     now = time.time()
-    if not dc_helpers._is_dc_admin(bot, accid, msg.from_id):
+    is_admin = dc_helpers._is_dc_admin(bot, accid, msg.from_id)
+    if not is_admin:
         diff = now - state._newgroup_anti_spam.get(msg.from_id, 0)
         if diff < config.NEWGROUP_COOLDOWN_SECONDS:
             remaining_sec = max(1, int(config.NEWGROUP_COOLDOWN_SECONDS - diff))
             dc_helpers._send(bot, accid, msg.chat_id, f"⏳ You can create another group in {remaining_sec}s.")
+            return
+        refusal = _newgroup_refusal(msg.from_id, now)
+        if refusal:
+            dc_helpers._send(bot, accid, msg.chat_id, refusal)
             return
     state._newgroup_anti_spam[msg.from_id] = now
 
@@ -867,6 +896,11 @@ def newgroup_command(bot, accid, event):
         dc_helpers._send(bot, accid, msg.chat_id, "❌ Failed to create group. Please try again later.")
         return
 
+    if not is_admin:
+        try:
+            database.record_created_group(new_chat_id, msg.from_id)
+        except Exception as e:
+            config.logger.error(f"/newgroup: could not record chat {new_chat_id}: {e}")
     config.logger.info(f"/newgroup: created chat {new_chat_id} {group_name!r} for contact {msg.from_id}")
     dc_helpers._send(bot, accid, msg.chat_id, f"✅ Group '{group_name}' created!\n\nJoin link: {invite_link}")
 
@@ -890,16 +924,21 @@ def relays_command(bot, accid, event, skip_cooldown: bool = False):
 
     # Update timestamp
     state._chat_relays_anti_spam[msg.chat_id] = now
+    # Reading every member's addresses is many RPC calls: off the event thread
+    dc_helpers.run_heavy(bot, accid, msg, "relays", _relays_work, bot, accid, msg, now)
 
+
+def _relays_work(bot, accid, msg, now):
     try:
-        contacts = bot.rpc.get_chat_contacts(accid, msg.chat_id)
+        group_members = dc_helpers.get_chat_members(bot, accid, msg.chat_id, include_self=False)
+        if group_members is None:
+            raise RuntimeError("member list unavailable")
         found_users = []
         members = []  # (contact_id, name, relay domains) for the unreachable-relay block
-        for contact_id in contacts:
+        for contact_id, contact in group_members:
             if contact_id == config.DC_CONTACT_ID_SELF:
                 continue
-            
-            contact = bot.rpc.get_contact(accid, contact_id)
+
             if isinstance(contact, dict):
                 primary_addr = contact.get("address", "no_address")
                 name = contact.get("name") or contact.get("display_name") or "Unknown"
@@ -920,7 +959,7 @@ def relays_command(bot, accid, event, skip_cooldown: bool = False):
             relay_domains = set()
             try:
                 # Encryption info typically lists all associated addresses (transports)
-                enc_info = bot.rpc.get_contact_encryption_info(accid, contact_id)
+                enc_info = dc_helpers.get_contact_enc_info(bot, accid, contact_id)
                 if enc_info:
                     # Extract emails using a standard pattern
                     emails = re.findall(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+', enc_info)

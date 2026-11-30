@@ -169,6 +169,8 @@ _reader_pool = _ReaderConnectionPool(max_size=16)
 def close_db():
     """Closes the shared writer connection and all pooled reader connections."""
     global _writer_conn, _writer_conn_db_path
+    _invalidate_away_cache()
+    _invalidate_admin_fp_cache()
     with _write_lock:
         if _writer_conn is not None:
             try:
@@ -251,6 +253,8 @@ def generate_channel_token() -> str:
 
 
 def init_db():
+    _invalidate_away_cache()
+    _invalidate_admin_fp_cache()
     with _writer_transaction() as conn:
         cursor = conn.cursor()
         
@@ -400,6 +404,11 @@ def init_db():
         # link is public anyway, mirroring the posts to the web is not.
         if "web_enabled" not in channel_cols:
             cursor.execute("ALTER TABLE catalog_channels ADD COLUMN web_enabled INTEGER DEFAULT 1")
+        # 1 = a group (members write), 0 = a broadcast channel or not known yet (rows from before 2.58.0;
+        # channels.mark_existing_mirrored_groups sets it once at startup). A group is mirrored to the web
+        # only when the bot admin turns it on; the review preview does not show it either (audit #11).
+        if "is_group" not in channel_cols:
+            cursor.execute("ALTER TABLE catalog_channels ADD COLUMN is_group INTEGER DEFAULT 0")
 
         # Backfill tokens for any channels without one
         cursor.execute("SELECT id FROM catalog_channels WHERE token IS NULL")
@@ -452,6 +461,14 @@ def init_db():
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_ap_followers_token ON ap_followers(actor_token)")
         try:
             cursor.execute("ALTER TABLE ap_followers ADD COLUMN follower_public_key TEXT")
+        except sqlite3.OperationalError:
+            pass
+        try:  # deliveries to this follower's inbox that failed in a row (audit #5)
+            cursor.execute("ALTER TABLE ap_followers ADD COLUMN failed_deliveries INTEGER DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass
+        try:  # when the current run of failed deliveries began (NULL: no run)
+            cursor.execute("ALTER TABLE ap_followers ADD COLUMN first_failed_at REAL")
         except sqlite3.OperationalError:
             pass
 
@@ -665,6 +682,17 @@ def init_db():
             )
         ''')
 
+        # Groups made by /newgroup for users, until they are in use (audit #8): counted for the daily
+        # caps, and deleted when the bot is still alone in them after NEWGROUP_UNUSED_HOURS
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS created_groups (
+                chat_id INTEGER PRIMARY KEY,
+                creator_contact_id INTEGER,
+                created_at REAL
+            )
+        ''')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_created_groups_created ON created_groups(created_at)')
+
         # Echo call service log (one row per answered call)
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS call_echo_log (
@@ -760,6 +788,7 @@ def init_db():
         # Additional query performance indexes
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_autokick_warnings_chat ON autokick_warnings(chat_id)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_pending_requests_chat ON pending_requests(chat_id, approved)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_pending_requests_requester ON pending_requests(requester_contact_id, chat_id, approved)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_away_notif_updated ON away_notifications(away_updated_at)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_cmping_history_checked ON cmping_history(checked_at)')
     _secure_db_file_permissions()
@@ -769,6 +798,7 @@ def set_config(key: str, value: str):
     with _writer_transaction() as conn:
         cursor = conn.cursor()
         cursor.execute("INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)", (key, str(value)))
+    _invalidate_admin_fp_cache()
 
 
 def get_config(key: str) -> str:
@@ -784,6 +814,26 @@ def get_chat_monitored_since(chat_id: int) -> float:
         cursor.execute("SELECT monitored_since FROM chats WHERE chat_id = ?", (chat_id,))
         row = cursor.fetchone()
         return row[0] if row else None
+
+def get_all_chats_info() -> dict:
+    """{chat_id: (monitored_since, autokick_days)} for every row of `chats`, in one query."""
+    with _reader_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT chat_id, monitored_since, autokick_days FROM chats")
+        return {r[0]: (r[1], r[2] or 0) for r in cursor.fetchall()}
+
+
+def set_chats_monitored_since_many(chat_ids, timestamp: float):
+    """Start monitoring several chats in one transaction (existing rows are only filled in when empty)."""
+    rows = [(cid, timestamp) for cid in chat_ids]
+    if not rows:
+        return
+    with _writer_transaction() as conn:
+        cursor = conn.cursor()
+        cursor.executemany("INSERT OR IGNORE INTO chats (chat_id, monitored_since, autokick_days) VALUES (?, ?, 0)", rows)
+        cursor.executemany("UPDATE chats SET monitored_since = ? WHERE chat_id = ? AND monitored_since IS NULL",
+                           [(timestamp, cid) for cid in chat_ids])
+
 
 def set_chat_monitored_since(chat_id: int, timestamp: float):
     with _writer_transaction() as conn:
@@ -856,6 +906,14 @@ def get_autokick_warning(chat_id: int, contact_id: int) -> float | None:
         cursor.execute("SELECT warned_at FROM autokick_warnings WHERE chat_id = ? AND contact_id = ?", (chat_id, contact_id))
         row = cursor.fetchone()
         return row[0] if row else None
+
+def get_autokick_warnings_for_chat(chat_id: int) -> dict:
+    """{contact_id: warned_at} for one chat, in one query."""
+    with _reader_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT contact_id, warned_at FROM autokick_warnings WHERE chat_id = ?", (chat_id,))
+        return {r[0]: r[1] for r in cursor.fetchall()}
+
 
 def clear_autokick_warning(chat_id: int, contact_id: int):
     """Clear the autokick warning for a contact in a chat (e.g. if they spoke or were kicked)."""
@@ -982,12 +1040,31 @@ def claim_admin(email: str, fingerprint: str) -> bool:
             return False
         conn.executemany("INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)",
                          (("admin_dc_email", email), ("admin_dc_fingerprint", fingerprint)))
-        return True
+    _invalidate_admin_fp_cache()
+    return True
+
+
+# The admin check runs for many contacts in a pass; the fingerprint is read from the config table at
+# most every 30 s (set_config and claim_admin drop the copy; set_admin.py in another process is
+# picked up within the 30 s).
+_ADMIN_FP_TTL = 30.0
+_admin_fp_cache: tuple | None = None  # (read_at, db_path, value)
+
+
+def _invalidate_admin_fp_cache():
+    global _admin_fp_cache
+    _admin_fp_cache = None
 
 
 def get_admin_fingerprint():
     """Get the saved admin DC fingerprint."""
-    return get_config("admin_dc_fingerprint")
+    global _admin_fp_cache
+    cached = _admin_fp_cache
+    if cached and cached[1] == DB_PATH and time.time() - cached[0] < _ADMIN_FP_TTL:
+        return cached[2]
+    value = get_config("admin_dc_fingerprint")
+    _admin_fp_cache = (time.time(), DB_PATH, value)
+    return value
 
 
 def set_admin_fingerprint(fp):
@@ -1002,6 +1079,21 @@ def get_contact_first_seen(contact_id: int) -> float:
         cursor.execute("SELECT first_seen_at FROM contact_first_seen WHERE contact_id = ?", (contact_id,))
         row = cursor.fetchone()
         return row[0] if row else None
+
+def get_contacts_first_seen(contact_ids) -> dict:
+    """{contact_id: first_seen_at} for the known ones among contact_ids (chunked IN queries)."""
+    ids = list(dict.fromkeys(contact_ids))
+    out = {}
+    with _reader_connection() as conn:
+        cursor = conn.cursor()
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            cursor.execute(
+                f"SELECT contact_id, first_seen_at FROM contact_first_seen WHERE contact_id IN ({','.join('?' * len(chunk))})",
+                chunk)
+            out.update({r[0]: r[1] for r in cursor.fetchall()})
+    return out
+
 
 def ensure_contact_first_seen(contact_id: int, timestamp: float):
     """Record first-seen time for a contact if not already known (INSERT OR IGNORE)."""
@@ -1130,6 +1222,10 @@ def cleanup_old_records(retention_days: int = 30) -> dict[str, int]:
         """)
         cleaned["autokick_warnings"] = cursor.rowcount
 
+        # 4. Join requests: decided ones and forgotten open ones after 30 days
+        cursor.execute("DELETE FROM pending_requests WHERE created_at < ?", (cutoff_ts,))
+        cleaned["pending_requests"] = cursor.rowcount
+
     return cleaned
 
 
@@ -1212,6 +1308,57 @@ def add_pending_request(catalog_id: int, chat_id: int, requester_contact_id: int
         return request_id
 
 
+def add_pending_request_once(catalog_id: int, chat_id: int, requester_contact_id: int, requester_name: str,
+                             message: str, max_age_seconds: float) -> tuple[int, bool]:
+    """(request_id, created): the requester's open request for this chat when there is a recent one
+    (created=False), else a new one. The check and the insert are one transaction. An open request
+    older than max_age_seconds counts as forgotten and does not block a new one."""
+    now = time.time()
+    with _writer_transaction() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id FROM pending_requests WHERE requester_contact_id = ? AND chat_id = ? AND approved = 0 "
+            "AND created_at >= ? ORDER BY id DESC LIMIT 1",
+            (requester_contact_id, chat_id, now - max_age_seconds))
+        row = cursor.fetchone()
+        if row:
+            return row[0], False
+        cursor.execute(
+            "INSERT INTO pending_requests (catalog_id, chat_id, requester_contact_id, requester_name, message, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (catalog_id, chat_id, requester_contact_id, requester_name, message, now))
+        return cursor.lastrowid, True
+
+
+def record_created_group(chat_id: int, creator_contact_id: int):
+    with _writer_transaction() as conn:
+        conn.execute("INSERT OR REPLACE INTO created_groups (chat_id, creator_contact_id, created_at) VALUES (?, ?, ?)",
+                     (chat_id, creator_contact_id, time.time()))
+
+
+def count_created_groups(since: float, creator_contact_id: int | None = None) -> int:
+    with _reader_connection() as conn:
+        if creator_contact_id is None:
+            row = conn.execute("SELECT COUNT(*) FROM created_groups WHERE created_at >= ?", (since,)).fetchone()
+        else:
+            row = conn.execute("SELECT COUNT(*) FROM created_groups WHERE created_at >= ? AND creator_contact_id = ?",
+                               (since, creator_contact_id)).fetchone()
+        return row[0]
+
+
+def get_created_groups_before(timestamp: float, limit: int = 200) -> list[int]:
+    """Chat ids of /newgroup groups created before `timestamp` and not yet checked."""
+    with _reader_connection() as conn:
+        rows = conn.execute("SELECT chat_id FROM created_groups WHERE created_at < ? ORDER BY created_at LIMIT ?",
+                            (timestamp, limit)).fetchall()
+        return [r[0] for r in rows]
+
+
+def remove_created_group(chat_id: int):
+    with _writer_transaction() as conn:
+        conn.execute("DELETE FROM created_groups WHERE chat_id = ?", (chat_id,))
+
+
 def get_pending_request(request_id: int) -> dict:
     with _reader_connection() as conn:
         conn.row_factory = sqlite3.Row
@@ -1288,6 +1435,7 @@ def add_catalog_channel(chat_id: int, name: str, description: str, member_count:
                 status=CASE WHEN catalog_channels.is_deleted = 1 THEN 'approved' ELSE catalog_channels.status END,
                 web_enabled=CASE WHEN catalog_channels.is_deleted = 1 THEN 1 ELSE catalog_channels.web_enabled END,
                 submitted_by=CASE WHEN catalog_channels.is_deleted = 1 THEN NULL ELSE catalog_channels.submitted_by END,
+                is_group=CASE WHEN catalog_channels.is_deleted = 1 THEN 0 ELSE catalog_channels.is_group END,
                 is_deleted=0,
                 deleted_at=NULL
         ''', (chat_id, name, description, member_count, invite_link, token, 1 if is_public else 0))
@@ -1431,13 +1579,14 @@ def channel_web_visible(channel: dict | None) -> bool:
     """Whether the web preview, RSS and ActivityPub may show this channel.
 
     A channel listed without web mirroring (web_enabled = 0) is hidden, except while
-    it waits for review: the admin checks it through the secret preview link.
+    it waits for review: the admin checks it through the secret preview link. A group
+    (is_group = 1) has no such exception: its members never agreed to a preview.
     """
     if not channel:
         return False
     if channel.get("web_enabled", 1) in (None, 1):
         return True
-    return channel.get("status") == "pending"
+    return channel.get("status") == "pending" and not channel.get("is_group")
 
 
 def get_web_channel_by_token(token: str) -> dict | None:
@@ -1468,6 +1617,11 @@ def set_catalog_chat_status(catalog_id: int, status: str) -> bool:
         cursor = conn.cursor()
         cursor.execute("UPDATE catalog_chats SET status = ? WHERE id = ?", (status, catalog_id))
         return cursor.rowcount > 0
+
+
+def set_catalog_channel_is_group(chat_id: int, is_group: bool):
+    with _writer_transaction() as conn:
+        conn.execute("UPDATE catalog_channels SET is_group = ? WHERE chat_id = ?", (1 if is_group else 0, chat_id))
 
 
 def set_catalog_channel_submission(chat_id: int, submitter_id: int, web_enabled: bool):
@@ -2241,6 +2395,36 @@ def get_all_cmping_downtime_events(limit: int = 10) -> list[dict]:
         rows = cursor.fetchall()
         return [dict(r) for r in rows]
 
+# The whole away_status table (a few rows) is read once and kept: the away check runs on every
+# group message and used to query per member. Rewritten only by set/remove below (one process
+# owns the database), so those two drop the copy. Keyed by DB_PATH for the tests.
+_away_cache: dict | None = None
+_away_cache_path = None
+_away_cache_lock = threading.Lock()
+
+
+def _invalidate_away_cache():
+    global _away_cache
+    with _away_cache_lock:
+        _away_cache = None
+
+
+def get_all_away_status() -> dict:
+    """{contact_id: (away_text, updated_at)} for everyone who is away. One query, then cached."""
+    global _away_cache, _away_cache_path
+    with _away_cache_lock:
+        if _away_cache is not None and _away_cache_path == DB_PATH:
+            return _away_cache
+    with _reader_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT contact_id, away_text, updated_at FROM away_status")
+        data = {r[0]: (r[1], r[2]) for r in cursor.fetchall()}
+    with _away_cache_lock:
+        _away_cache = data
+        _away_cache_path = DB_PATH
+    return data
+
+
 def set_away_status(contact_id: int, away_text: str):
     """Set the away status text for a contact."""
     with _writer_transaction() as conn:
@@ -2251,6 +2435,7 @@ def set_away_status(contact_id: int, away_text: str):
         )
         # Clear debounce notifications for this user when status updates/resets
         cursor.execute("DELETE FROM away_notifications WHERE away_user_id = ?", (contact_id,))
+    _invalidate_away_cache()
 
 
 def remove_away_status(contact_id: int):
@@ -2263,29 +2448,19 @@ def remove_away_status(contact_id: int):
         )
         # Clear notifications for this user
         cursor.execute("DELETE FROM away_notifications WHERE away_user_id = ?", (contact_id,))
+    _invalidate_away_cache()
 
 
 def get_away_status(contact_id: int) -> str | None:
     """Get the away status text for a contact, or None if not away."""
-    with _reader_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT away_text FROM away_status WHERE contact_id = ?",
-            (contact_id,)
-        )
-        row = cursor.fetchone()
-        return row[0] if row else None
+    row = get_all_away_status().get(contact_id)
+    return row[0] if row else None
+
 
 def get_away_status_details(contact_id: int) -> tuple[str, float] | None:
     """Get the away status text and updated_at timestamp for a contact, or None if not away."""
-    with _reader_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT away_text, updated_at FROM away_status WHERE contact_id = ?",
-            (contact_id,)
-        )
-        row = cursor.fetchone()
-        return (row[0], row[1]) if row else None
+    return get_all_away_status().get(contact_id)
+
 
 def has_notified_away(away_user_id: int, recipient_id: int, away_updated_at: float) -> bool:
     """Check if a recipient has already been notified about this specific away status."""
@@ -2364,8 +2539,64 @@ def add_ap_follower(actor_token: str, follower_actor_id: str,
             ON CONFLICT(actor_token, follower_actor_id) DO UPDATE SET
                 follower_inbox=excluded.follower_inbox,
                 follower_shared_inbox=excluded.follower_shared_inbox,
+                failed_deliveries=0,
                 follower_public_key=COALESCE(excluded.follower_public_key, ap_followers.follower_public_key)
         ''', (actor_token, follower_actor_id, follower_inbox, follower_shared_inbox, follower_public_key, time.time()))
+
+
+def count_ap_followers_of_host(actor_token: str, host: str) -> int:
+    """Followers of a channel whose actor lives on `host` (the cap against one host filling a channel)."""
+    host = (host or "").lower()
+    esc = host.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    with _reader_connection() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM ap_followers WHERE actor_token = ? AND "
+            "(lower(follower_actor_id) LIKE ? ESCAPE '\\' OR lower(follower_actor_id) LIKE ? ESCAPE '\\')",
+            (actor_token, f"https://{esc}/%", f"http://{esc}/%")).fetchone()
+        return row[0]
+
+
+def has_ap_follower(actor_token: str, follower_actor_id: str) -> bool:
+    with _reader_connection() as conn:
+        return conn.execute("SELECT 1 FROM ap_followers WHERE actor_token = ? AND follower_actor_id = ?",
+                            (actor_token, follower_actor_id)).fetchone() is not None
+
+
+def record_ap_delivery_results(ok_inboxes, failed_inboxes, max_failures: int,
+                               min_failing_seconds: float = 0, now: float | None = None) -> int:
+    """After a post was delivered: a success clears the failure count and the time of the first failure
+    of the inboxes that took it; a failure adds one and, for the first failure of a run, stores its time.
+    The followers of an inbox are deleted only when it failed `max_failures` times in a row AND the run
+    has lasted more than `min_failing_seconds` (a week by default in the bot), so a short outage of the
+    other side never costs followers. The counter is per inbox, not per channel: channels whose
+    followers share an inbox share it, which is right, as the inbox is what is down; the time window
+    keeps one busy afternoon from adding up across channels. One transaction, no per-follower query.
+    Returns the number of followers deleted."""
+    if not ok_inboxes and not failed_inboxes:
+        return 0
+    now = time.time() if now is None else now
+    with _writer_transaction() as conn:
+        cursor = conn.cursor()
+        for i in range(0, len(ok_inboxes), 400):
+            chunk = ok_inboxes[i:i + 400]
+            marks = ",".join("?" * len(chunk))
+            cursor.execute(f"UPDATE ap_followers SET failed_deliveries = 0, first_failed_at = NULL WHERE "
+                           f"(failed_deliveries > 0 OR first_failed_at IS NOT NULL) AND "
+                           f"COALESCE(follower_shared_inbox, follower_inbox) IN ({marks})", chunk)
+        dropped = 0
+        for i in range(0, len(failed_inboxes), 400):
+            chunk = failed_inboxes[i:i + 400]
+            marks = ",".join("?" * len(chunk))
+            cursor.execute(f"UPDATE ap_followers SET failed_deliveries = COALESCE(failed_deliveries, 0) + 1, "
+                           f"first_failed_at = COALESCE(first_failed_at, ?) WHERE "
+                           f"COALESCE(follower_shared_inbox, follower_inbox) IN ({marks})", (now, *chunk))
+            if max_failures > 0:
+                cursor.execute(f"DELETE FROM ap_followers WHERE COALESCE(failed_deliveries, 0) >= ? AND "
+                               f"first_failed_at IS NOT NULL AND first_failed_at <= ? AND "
+                               f"COALESCE(follower_shared_inbox, follower_inbox) IN ({marks})",
+                               (max_failures, now - min_failing_seconds, *chunk))
+                dropped += cursor.rowcount
+        return dropped
 
 
 def get_follower_public_key(follower_actor_id: str) -> str | None:
@@ -2599,6 +2830,15 @@ def get_cmcall_results(limit: int = 30) -> list[dict]:
     for r in rows:
         r["success"] = bool(r["success"])
     return rows
+
+
+def get_all_cmcall_servers() -> dict:
+    """{server: info dict as get_cmcall_server returns it} for every server with a call status, in one query."""
+    cols = ("status", "error", "since", "turn", "degraded_streak", "updated_at")
+    with _reader_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(f"SELECT server, {', '.join(cols)} FROM cmcall_servers")
+        return {r[0]: dict(zip(cols, r[1:])) for r in cursor.fetchall()}
 
 
 def get_cmcall_server(server: str) -> dict:

@@ -430,9 +430,13 @@ def _legend(limits: tuple[float, ...], any_listed: bool) -> str:
 
 
 @config.dc_cli.on(events.NewMessage(command="/cmpinglist"))
-def cmpinglist_command(bot, accid, event):
-    monitor = state._snapshot_cmping_state()
+def cmpinglist_command(bot, accid, event, skip_cooldown: bool = False):
     msg = event.msg
+    if not skip_cooldown and dc_helpers.command_on_cooldown(
+            bot, accid, msg, "cmpinglist", state._chat_cmpinglist_anti_spam, config.CMLIST_COOLDOWN_SECONDS,
+            cmpinglist_command, bot, accid, event):
+        return
+    monitor = state._snapshot_cmping_state()
 
     # /cmpinglist 🇷🇺 or /cmpinglist ru: only the servers in that country
     wanted = None
@@ -455,12 +459,17 @@ def cmpinglist_command(bot, accid, event):
     lines = ["📡 **CMPing Monitor Servers" + (f" {iplookup._flag(wanted)}" if wanted else "") + ":**\n"]
 
     # Averages of all servers (also when filtering: a circle must not change with the filter)
-    averages = {d: database.get_average_ping_for_server(d, limit=100) for d in all_servers}
+    # One query for all averages, one for the call status of all servers, one whitelist switch read
+    # (it was one or more queries per server, about 200 for 40 relays)
+    batched = database.get_average_pings_for_servers(all_servers, limit=100)
+    averages = {d: batched.get(d.strip().lower(), (None, 0)) for d in all_servers}
     limits = ping_scale([avg for avg, _ in averages.values() if avg is not None])
-    listed = {d for d in all_servers if relaygeo.whitelisted(d)}  # in the RU mobile whitelist
+    listed = relaygeo.whitelisted_many(all_servers)  # in the RU mobile whitelist
+    call_skipped = database.get_cmcall_skipped()
+    call_infos = database.get_all_cmcall_servers()
 
     def format_server_entry(idx, domain):
-        return _format_ping_entry(idx, domain) + f" · {cmcall_monitor.server_badge(domain)}"
+        return _format_ping_entry(idx, domain) + f" · {cmcall_monitor.server_badge(domain, call_skipped, call_infos)}"
 
     def _format_ping_entry(idx, domain):
         fl = relaygeo.flag(domain)

@@ -73,25 +73,6 @@ def _match_rank(contact, nick: str) -> int:
     return 0
 
 
-def _chat_members(bot, accid, chat_id: int) -> list | None:
-    """Members of the chat as (contact_id, contact), the bot itself included."""
-    try:
-        member_ids = bot.rpc.get_chat_contacts(accid, chat_id)
-    except Exception as e:
-        config.logger.error(f"Failed to get chat contacts for mention in chat {chat_id}: {e}")
-        return None
-
-    members = []
-    for contact_id in member_ids:
-        if contact_id <= 9 and contact_id != config.DC_CONTACT_ID_SELF:
-            continue
-        try:
-            members.append((contact_id, bot.rpc.get_contact(accid, contact_id)))
-        except Exception:
-            continue
-    return members
-
-
 def resolve_mention(members, nick: str):
     """(member, matched) for nick: member is the (contact_id, contact) it names or None;
     matched is False when nick fits no member at all (not even ambiguously).
@@ -206,23 +187,9 @@ def _send_username_hint(bot, accid, msg, nick: str, members, cooldown_key, now: 
 
 
 def find_last_message_from(bot, accid, chat_id: int, contact_id: int, before_msg_id: int) -> int | None:
-    """Id of contact_id's latest non-info message in the chat before before_msg_id."""
-    try:
-        msg_ids = bot.rpc.get_message_ids(accid, chat_id, False, False)
-    except Exception as e:
-        config.logger.error(f"Failed to get message IDs for mention in chat {chat_id}: {e}")
-        return None
-
-    for msg_id in reversed(msg_ids[-MENTION_SCAN_LIMIT:]):
-        if msg_id >= before_msg_id:
-            continue
-        try:
-            m = bot.rpc.get_message(accid, msg_id)
-        except Exception:
-            continue
-        if m.from_id == contact_id and not getattr(m, "is_info", False):
-            return msg_id
-    return None
+    """Id of contact_id's latest non-info message in the chat before before_msg_id.
+    Read in batches (dc_helpers.find_last_message_from), newest first, stopping at the first hit."""
+    return dc_helpers.find_last_message_from(bot, accid, chat_id, contact_id, before_msg_id, MENTION_SCAN_LIMIT)
 
 
 def _quoted_sender(bot, accid, msg) -> int | None:
@@ -253,15 +220,18 @@ def handle_mention(bot, accid, msg) -> bool:
         return False
     if msg.from_id <= 9 or msg.from_id == config.DC_CONTACT_ID_SELF:
         return False
-    if not _is_group(bot, accid, msg.chat_id):
-        return False
-
     key = (msg.chat_id, msg.from_id)
     now = time.time()
     if now - state._mention_anti_spam.get(key, 0) < config.MENTION_COOLDOWN_SECONDS:
         return False
+    if not _is_group(bot, accid, msg.chat_id):
+        return False
 
-    members = _chat_members(bot, accid, msg.chat_id)
+    # Reserve the cooldown before any lookup: a nick that fits nobody, an ambiguous one or a person
+    # without recent messages used to cost the full member and message scan again with every message
+    state._mention_anti_spam[key] = now
+
+    members = dc_helpers.get_chat_members(bot, accid, msg.chat_id)
     if members is None:
         return False
     target, matched = resolve_mention(members, nick)

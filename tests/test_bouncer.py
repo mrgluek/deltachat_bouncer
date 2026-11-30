@@ -1574,8 +1574,10 @@ class TestBouncerBot(unittest.TestCase):
         with patch('dc_helpers._is_dc_admin', side_effect=lambda b, a, cid: cid == 10):
             overview = moderation._get_chat_autokick_overview(mock_bot, 1, chat_id, 90)
             self.assertEqual(overview["monitored_days"], 15)
-            self.assertEqual(overview["total_members"], 3) # 20, 30, 40 (excluding self and admin)
-            self.assertEqual(overview["active_count"], 1) # 20
+            # 10, 20, 30, 40: the bot itself is left out; the admin is only looked for among members past
+            # the warning threshold (that needs a key fingerprint), so an active admin counts as active
+            self.assertEqual(overview["total_members"], 4)
+            self.assertEqual(overview["active_count"], 2) # 10, 20
             self.assertEqual(overview["silent_count"], 2) # 30, 40
             # Earliest warning: warn_threshold is 83d. Contact 30 has 15d observation -> 83 - 15 = 68 days left
             self.assertEqual(overview["earliest_warn_days"], 68)
@@ -1637,7 +1639,7 @@ class TestBouncerBot(unittest.TestCase):
             commands.bounce_command(mock_bot, 1, mock_event)
             mock_send.assert_called_once()
             msg_text = mock_send.call_args[0][3]
-            self.assertIn("All 2 members are active", msg_text)
+            self.assertIn("All 3 members are active", msg_text)
 
     def test_independent_cooldowns_bounce_top_invite(self):
         """Verify /bounce, /top, and /invite enforce independent anti-spam cooldowns."""
@@ -2014,8 +2016,9 @@ class TestBouncerBot(unittest.TestCase):
             mock_deliver.assert_not_called()
             mock_backfill.assert_not_called()
 
-    def test_api_v1_instance_admin_dc_email(self):
-        """Verify handle_api_v1_instance returns email from admin_dc_email."""
+    def test_api_v1_instance_does_not_show_the_admin_address(self):
+        """The admin's Delta Chat address is not given to anybody who asks (audit #14); a contact
+        address is shown only when INSTANCE_CONTACT_EMAIL is set."""
         import asyncio
         database.set_config("admin_dc_email", "admin@deltachat.org")
         req = MagicMock()
@@ -2023,8 +2026,11 @@ class TestBouncerBot(unittest.TestCase):
         req.host = "chat.example.org"
         res = asyncio.run(web.ap_routes.handle_api_v1_instance(req))
         self.assertEqual(res.status, 200)
-        data = json.loads(res.text)
-        self.assertEqual(data.get("email"), "admin@deltachat.org")
+        self.assertEqual(json.loads(res.text).get("email"), "")
+        self.assertNotIn("admin@deltachat.org", res.text)
+        with patch.object(config, "INSTANCE_CONTACT_EMAIL", "contact@example.org"):
+            res = asyncio.run(web.ap_routes.handle_api_v1_instance(req))
+        self.assertEqual(json.loads(res.text).get("email"), "contact@example.org")
 
     def test_web_templates_light_mode_and_zero_repaint(self):
         """Verify landing and channel preview HTML templates include light mode and zero repaint styles."""
@@ -2295,7 +2301,20 @@ class TestNewGroup(unittest.TestCase):
     """/newgroup creates a group and replies with its join link; plain /newgroup is also handled where Ntfy Bot is a member."""
 
     def setUp(self):
+        database.close_db()
+        database.DB_PATH = TEST_DB
+        database.init_db()
+        self.addCleanup(self._drop_db)
         state._newgroup_anti_spam.clear()
+        for contact_id in (7, 8):  # known for a long time: past NEWGROUP_MIN_AGE_DAYS
+            database.ensure_contact_first_seen(contact_id, 1.0)
+
+    @staticmethod
+    def _drop_db():
+        database.close_db()
+        for suffix in ("", "-wal", "-shm"):
+            if os.path.exists(TEST_DB + suffix):
+                os.remove(TEST_DB + suffix)
 
     def _event(self, payload="Delta Cats", text=None, from_id=7):
         event = MagicMock()

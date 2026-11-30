@@ -27,7 +27,14 @@ import dc_helpers
 import mentions
 import moderation
 import relay_notes
+import state
 import web.routes
+
+
+def _one_line(text: str, limit: int) -> str:
+    """Text chosen by a sender, for a message that carries commands: one line, at most `limit` characters."""
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[:max(0, limit - 1)].rstrip() + "…"
 
 
 def _expire_invite_message(bot, accid, dc_chat_id, invite_msg_id):
@@ -75,7 +82,8 @@ def handle_dc_info_message(bot, accid, event):
     smt_str = str(smt).lower() if smt is not None else ""
     msg_text = (msg.text or "").lower()
     
-    config.logger.info(f"handle_dc_info_message: dc_chat_id={dc_chat_id}, smt={smt!r}, smt_str={smt_str!r}, msg_text={msg_text!r}")
+    # DEBUG, not INFO: the text carries member names and group events
+    config.logger.debug(f"handle_dc_info_message: dc_chat_id={dc_chat_id}, smt={smt!r}, smt_str={smt_str!r}, msg_text={msg_text!r}")
     
     # Channel renamed / new picture: refresh the catalog. Handled first and returned
     # early, because the member-event text fallback below matches words like
@@ -99,9 +107,10 @@ def handle_dc_info_message(bot, accid, event):
         pass
         
     if not is_member_event:
-        is_member_event = any(kw in smt_str or kw in msg_text for kw in ("memberadded", "memberremoved", "member_added", "member_removed", "left", "added", "removed"))
-        is_join_event = any(kw in smt_str or kw in msg_text for kw in ("memberadded", "member_added", "joined", "added"))
-        is_remove_event = any(kw in smt_str or kw in msg_text for kw in ("memberremoved", "member_removed", "left", "removed"))
+        # Only the system message type, never the text: the text carries names chosen by members
+        is_member_event = any(kw in smt_str for kw in ("memberadded", "memberremoved", "member_added", "member_removed"))
+        is_join_event = any(kw in smt_str for kw in ("memberadded", "member_added"))
+        is_remove_event = any(kw in smt_str for kw in ("memberremoved", "member_removed"))
 
     info_contact_id = None
     for attr_name in ('info_contact_id', 'infoContactId'):
@@ -116,9 +125,8 @@ def handle_dc_info_message(bot, accid, event):
     if is_remove_event:
         if info_contact_id == config.DC_CONTACT_ID_SELF:
             is_self_removed = True
-        elif any(p in msg_text for p in ("you were removed", "you left", "removed you")):
-            is_self_removed = True
-        elif info_contact_id is None or info_contact_id == config.DC_CONTACT_ID_SELF:
+        elif info_contact_id is None:
+            # No contact id: only a membership check can tell (never the text, it holds member names)
             try:
                 contacts = bot.rpc.get_chat_contacts(accid, dc_chat_id)
                 if config.DC_CONTACT_ID_SELF not in contacts:
@@ -309,7 +317,11 @@ def handle_all_messages(bot, accid, event):
         mentions.handle_mention_async(bot, accid, msg)
     
     # ── Away Check ──
-    if msg.from_id > 9 and msg.from_id != config.DC_CONTACT_ID_SELF and not text.startswith("/"):
+    # The away table is tiny and cached (database.get_all_away_status): when nobody is away, a message
+    # costs no RPC and no query here; otherwise the table is intersected with the cached member ids
+    away_map = (database.get_all_away_status()
+                if msg.from_id > 9 and msg.from_id != config.DC_CONTACT_ID_SELF and not text.startswith("/") else {})
+    if away_map:
         notified_away_user_ids = set()
         message_text = (msg.text or "").lower()
 
@@ -336,11 +348,10 @@ def handle_all_messages(bot, accid, event):
                     config.logger.error(f"Error checking quote sender in away check: {e}")
 
         # 2. Check if this message mentions any away user in the current chat by their full name
-        try:
-            chat_contacts = bot.rpc.get_chat_contacts(accid, msg.chat_id)
-        except Exception as e:
-            config.logger.error(f"Failed to get chat contacts for away mention check: {e}")
-            chat_contacts = []
+        # The away table is intersected with the chat's member ids (cached for MEMBER_CACHE_SECONDS) first,
+        # so a message in a chat with no away member costs no RPC and no query
+        member_ids = dc_helpers.get_chat_member_ids(bot, accid, msg.chat_id) or set()
+        chat_contacts = [cid for cid in away_map if cid in member_ids]
 
         for contact_id in chat_contacts:
             if contact_id <= 9 or contact_id == msg.from_id or contact_id == config.DC_CONTACT_ID_SELF:
@@ -348,7 +359,7 @@ def handle_all_messages(bot, accid, event):
             if contact_id in notified_away_user_ids:
                 continue
 
-            details = database.get_away_status_details(contact_id)
+            details = away_map.get(contact_id)
             if not details:
                 continue
 
@@ -422,10 +433,10 @@ def handle_all_messages(bot, accid, event):
 
             chat_id = catalog_chat['chat_id']
             
-            # Check if user is already in the chat
+            # Check if user is already in the chat (member ids cached for a minute, not read per request)
             try:
-                contacts = bot.rpc.get_chat_contacts(accid, chat_id)
-                if msg.from_id in contacts:
+                contacts = dc_helpers.get_chat_member_ids(bot, accid, chat_id)
+                if contacts is not None and msg.from_id in contacts:
                     dc_helpers._send(bot, accid, msg.chat_id, "ℹ️ You are already a member of this chat.")
                     return
             except Exception as e:
@@ -450,18 +461,35 @@ def handle_all_messages(bot, accid, event):
                     config.logger.error(f"Failed to generate invite: {e}")
                     dc_helpers._send(bot, accid, msg.chat_id, "❌ Failed to generate invite link.")
             else:
-                # Private chat: request confirmation from participants in the chat
+                # Private chat: request confirmation from participants in the chat.
+                # The request is posted into the private group with text chosen by the sender, so it is
+                # limited: a cooldown per sender, one open request per sender and chat, a short one-line
+                # text, and nothing from a banned key.
+                now = time.time()
+                if now - state._join_request_anti_spam.get(msg.from_id, 0) < config.JOIN_REQUEST_COOLDOWN_SECONDS:
+                    dc_helpers._send(bot, accid, msg.chat_id, "⏳ Please wait a little before sending another join request.")
+                    return
+                state._join_request_anti_spam[msg.from_id] = now
                 try:
+                    if database.count_banned() and any(database.is_fingerprint_banned(fp)
+                                                       for fp in moderation._fingerprints(bot, accid, msg.from_id)):
+                        dc_helpers._send(bot, accid, msg.chat_id, "❌ You cannot send join requests.")
+                        return
                     contact = bot.rpc.get_contact(accid, msg.from_id)
-                    requester_name = contact.name or contact.display_name or contact.address or "Unknown"
+                    requester_name = _one_line(contact.name or contact.display_name or contact.address or "Unknown",
+                                               config.JOIN_REQUEST_MAX_NAME)
+                    message_payload = _one_line(message_payload, config.JOIN_REQUEST_MAX_TEXT)
+                    request_id, created = database.add_pending_request_once(
+                        catalog_id, chat_id, msg.from_id, requester_name, message_payload,
+                        config.JOIN_REQUEST_OPEN_DAYS * 86400)
+                    if not created:
+                        dc_helpers._send(bot, accid, msg.chat_id,
+                                         "ℹ️ You already have a join request waiting for this chat. Please wait for approval.")
+                        return
                     user_chat_count = dc_helpers.get_user_chat_count(bot, accid, msg.from_id)
                     database.ensure_contact_first_seen(msg.from_id, time.time())
                     age = dc_helpers._get_contact_age_indicator(msg.from_id)
-                    
-                    request_id = database.add_pending_request(
-                        catalog_id, chat_id, msg.from_id, requester_name, message_payload
-                    )
-                    
+
                     if message_payload:
                         req_msg = (
                             f"{age} **{requester_name}** (💬 {user_chat_count}) wants to join this chat with following message: {message_payload}\n"

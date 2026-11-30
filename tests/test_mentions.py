@@ -41,6 +41,7 @@ except ImportError:
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
+import dc_helpers
 import mentions
 import state
 
@@ -114,6 +115,7 @@ class TestParseMention(unittest.TestCase):
 class TestHandleMention(unittest.TestCase):
     def setUp(self):
         state._mention_anti_spam.clear()
+        dc_helpers.clear_read_caches()
         self.messages = {
             100: msg(100, GLUEK, "old"),
             101: msg(101, GLUEK, "latest from Gluek"),
@@ -151,6 +153,7 @@ class TestHandleMention(unittest.TestCase):
     def test_short_prefix_is_ignored(self):
         # "Gl" fits both Gluek and Gleb, and is shorter than the prefix minimum anyway
         self.assertFalse(self.send("@Gl hi"))
+        state._mention_anti_spam.clear()  # a failed attempt now holds the cooldown too
         # "Gle" fits only Gleb
         self.assertTrue(self.send("@Gle hi", msg_id=201))
         self.assertEqual(self.rpc.sent[0][1].quoted_message_id, 103)
@@ -173,6 +176,7 @@ class TestHandleMention(unittest.TestCase):
 
     def test_skips_when_already_replying_to_target(self):
         self.assertFalse(self.send("@Gluek look", quote={"message_id": 100}))
+        state._mention_anti_spam.clear()
         self.assertTrue(self.send("@Gluek look", quote={"message_id": 102}, msg_id=201))
 
     def test_only_in_groups(self):
@@ -184,6 +188,16 @@ class TestHandleMention(unittest.TestCase):
     def test_ignores_bot_and_system_senders(self):
         self.assertFalse(self.send("@Gluek hi", from_id=config.DC_CONTACT_ID_SELF))
         self.assertFalse(self.send("@Gluek hi", from_id=2, msg_id=201))
+
+    def test_failed_lookup_holds_the_cooldown(self):
+        """A nick that fits nobody must not cost the member read again with every message."""
+        self.assertFalse(self.send("@Nobody hi"))
+        reads = []
+        orig = self.rpc.get_chat_contacts
+        self.rpc.get_chat_contacts = lambda *a: reads.append(a) or orig(*a)
+        for i in range(5):
+            self.assertFalse(self.send("@Nobody hi", msg_id=300 + i))
+        self.assertEqual(reads, [])
 
     def test_cooldown_per_sender(self):
         self.assertTrue(self.send("@Gluek one"))
@@ -215,6 +229,7 @@ DOESNM = (
 class TestUsernameLookup(unittest.TestCase):
     def setUp(self):
         state._mention_anti_spam.clear()
+        dc_helpers.clear_read_caches()
         mentions._username_cache.clear()
         self.messages = {101: msg(101, GLUEK, "hi")}
         self.rpc = FakeRpc(self.messages)
@@ -248,6 +263,7 @@ class TestUsernameLookup(unittest.TestCase):
         for extra in ('', ', "invite_link": "https://evil.example/#1A77"'):
             mentions._username_cache.clear()
             state._mention_anti_spam.clear()
+            dc_helpers.clear_read_caches()
             self.rpc.sent.clear()
             urlopen.return_value = FakeResponse(
                 '{"username": "doesnm", "type": "contact", "display_name": "doesnm", "url": "https://deltachat.id/doesnm"' + extra + '}'

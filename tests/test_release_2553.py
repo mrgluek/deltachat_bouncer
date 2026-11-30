@@ -137,7 +137,9 @@ class TestAutokickPassScale(Base):
             res = moderation._get_chat_autokick_overview(bot, 1, 100, 90)
             self.assertEqual(res["total_members"], 200)
         self.assertLessEqual(bot.rpc.get_chat_securejoin_qr_code.call_count, 1)
-        self.assertEqual(bot.rpc.get_contact_encryption_info.call_count, 200 * 3 * 2)
+        # Members inside the warning threshold need no fingerprint at all (audit #3); it used to be
+        # two get_contact_encryption_info calls per member and pass
+        self.assertEqual(bot.rpc.get_contact_encryption_info.call_count, 0)
 
     def test_help_command_costs_at_most_one_qr_call(self):
         database.set_admin_fingerprint(ADMIN_FP)

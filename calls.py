@@ -140,6 +140,25 @@ class EchoCallManager:
                     session.contact_id = rpc.get_message(accid, msg_id).from_id
                 except Exception:
                     session.contact_id = 0
+                # One echo call per contact at a time: a caller redialling used to hold every line
+                with self._lock:
+                    already = bool(session.contact_id) and any(
+                        other is not session and not other.finished and other.contact_id == session.contact_id
+                        for other in self.sessions.values())
+                    if already:
+                        session.finished = True
+                        session.end_reason = "already-in-call"
+                        self.sessions.pop(msg_id, None)
+                if already:
+                    config.logger.info(f"Echo call {msg_id}: contact {session.contact_id} already has a call, declined")
+                    _end_call(rpc, accid, msg_id)
+                    dc_helpers._send(self.bot, accid, chat_id,
+                                     f"{REPORT_PREFIX} You already have an echo call running, please hang up first.")
+                    try:
+                        rpc.delete_messages(accid, [msg_id])
+                    except Exception:
+                        pass
+                    return
                 ice = echo_ice_servers(rpc.ice_servers(accid))
                 # The greeting is the caller's own join tune (same as /join in a
                 # meeting, from their key fingerprint); the plain two-tone greeting

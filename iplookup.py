@@ -681,7 +681,7 @@ def _store(key: str, text: str):
             state._ip_lookup_cache.pop(oldest, None)
 
 
-def bg_ip_worker(bot, accid, chat_id, msg_id, kind, value):
+def bg_ip_worker(bot, accid, chat_id, msg_id, kind, value, sender=None):
     """Run one lookup in turn: one at a time, IP_LOOKUP_INTERVAL_SECONDS apart."""
     key = _cache_key(kind, value)
     try:
@@ -704,6 +704,7 @@ def bg_ip_worker(bot, accid, chat_id, msg_id, kind, value):
     finally:
         with state._ip_lookup_lock:
             state._ip_lookup_pending -= 1
+        dc_helpers.release_sender_slot("ip", sender)
 
 
 def _quoted_text(bot, accid, msg) -> str:
@@ -754,6 +755,9 @@ def ip_command(bot, accid, event):
         dc_helpers._send(bot, accid, msg.chat_id, cached, reply_to_id=msg.id)
         return
 
+    if not dc_helpers.acquire_sender_slot("ip", msg.from_id):
+        dc_helpers._send(bot, accid, msg.chat_id, "⏳ You already have lookups waiting, please wait for them.", reply_to_id=msg.id)
+        return
     with state._ip_lookup_lock:
         if state._ip_lookup_pending >= config.IP_LOOKUP_MAX_QUEUE:
             busy = True
@@ -762,10 +766,11 @@ def ip_command(bot, accid, event):
             state._ip_lookup_pending += 1
             ahead = state._ip_lookup_pending - 1
     if busy:
+        dc_helpers.release_sender_slot("ip", msg.from_id)
         dc_helpers._send(bot, accid, msg.chat_id, "⏳ Too many lookups queued, please try again in a minute.", reply_to_id=msg.id)
         return
 
     dc_helpers._react(bot, accid, msg.id, "⏳")
     if ahead:
         config.logger.info(f"/ip: queued behind {ahead} lookup(s)")
-    threading.Thread(target=bg_ip_worker, args=(bot, accid, msg.chat_id, msg.id, kind, value), daemon=True).start()
+    threading.Thread(target=bg_ip_worker, args=(bot, accid, msg.chat_id, msg.id, kind, value, msg.from_id), daemon=True).start()

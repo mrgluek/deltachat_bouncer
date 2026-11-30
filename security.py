@@ -18,6 +18,17 @@ import database
 _rate_limit_lock = threading.Lock()
 _rate_limits: dict[str, list[float]] = {}  # key -> [timestamps]
 _TRUSTED_PROXIES = {"127.0.0.1", "::1", "localhost", "testclient"}
+# More reverse proxies whose X-Forwarded-For and X-Ingress-Path are believed: WEB_TRUSTED_PROXIES in
+# .env, comma-separated addresses (for example the Docker bridge gateway when the proxy reaches the
+# container through the published port). Empty by default: only the local ones above.
+_TRUSTED_PROXIES |= {a.strip() for a in os.environ.get("WEB_TRUSTED_PROXIES", "").split(",") if a.strip()}
+
+
+def _peer_is_trusted_proxy(request) -> bool:
+    peer_ip = getattr(request, "remote", None)
+    peer_ip = peer_ip.strip() if isinstance(peer_ip, str) else "unknown"
+    # "unknown" is a request without a peer address (test doubles)
+    return peer_ip in _TRUSTED_PROXIES or peer_ip.startswith("127.") or peer_ip == "unknown"
 
 
 def _get_client_ip(request) -> str:
@@ -124,7 +135,10 @@ _INGRESS_PATH_REGEX = re.compile(r"/[A-Za-z0-9._~/-]{0,200}")
 
 
 def _get_ingress_path(request) -> str:
-    """Accept only a short absolute path, including Home Assistant ingress paths."""
+    """Accept only a short absolute path, including Home Assistant ingress paths, and only from a trusted
+    proxy: from anybody else the header would change the links of the page and its cache key."""
+    if not _peer_is_trusted_proxy(request):
+        return ""
     path = request.headers.get("X-Ingress-Path", "")
     if (not isinstance(path, str) or not _INGRESS_PATH_REGEX.fullmatch(path)
             or "//" in path or any(part in (".", "..") for part in path.split("/"))):

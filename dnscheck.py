@@ -882,7 +882,7 @@ def _cache_put(key, text):
             state._dns_cache.pop(oldest, None)
 
 
-def _worker(bot, accid, chat_id, msg_id, job, key):
+def _worker(bot, accid, chat_id, msg_id, job, key, sender=None):
     """Run ``job()`` (returns the reply text) on the pool; /dns and /host share it."""
     try:
         text = _cache_get(key)  # an identical request ahead in the queue may have filled it
@@ -899,6 +899,7 @@ def _worker(bot, accid, chat_id, msg_id, job, key):
     finally:
         with state._dns_lock:
             state._dns_pending -= 1
+        dc_helpers.release_sender_slot("dns", sender)
 
 
 _pool = ThreadPoolExecutor(max_workers=config.DNS_WORKERS, thread_name_prefix="dns-report")
@@ -911,16 +912,21 @@ def _answer(bot, accid, msg, key, job):
         dc_helpers._send(bot, accid, msg.chat_id, cached, reply_to_id=msg.id)
         return
 
+    if not dc_helpers.acquire_sender_slot("dns", msg.from_id):
+        dc_helpers._send(bot, accid, msg.chat_id, "⏳ You already have DNS reports waiting, please wait for them.",
+                         reply_to_id=msg.id)
+        return
     with state._dns_lock:
         full = state._dns_pending >= config.DNS_MAX_QUEUE
         if not full:
             state._dns_pending += 1
     if full:
+        dc_helpers.release_sender_slot("dns", msg.from_id)
         dc_helpers._send(bot, accid, msg.chat_id, "⏳ The DNS queue is full, please try again in a minute.",
                          reply_to_id=msg.id)
         return
     dc_helpers._react(bot, accid, msg.id, "⏳")
-    _pool.submit(_worker, bot, accid, msg.chat_id, msg.id, job, key)
+    _pool.submit(_worker, bot, accid, msg.chat_id, msg.id, job, key, msg.from_id)
 
 
 @config.dc_cli.on(events.NewMessage(command="/dig"))  # alias, for dig users
