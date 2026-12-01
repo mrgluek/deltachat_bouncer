@@ -987,6 +987,45 @@ class TestActivityPub(unittest.TestCase):
             self.assertEqual(resp.status, 202)
             self.assertEqual(database.get_ap_followers_count(token), 0)
 
+    def test_delete_from_403_actor_is_refused_at_info_not_warning(self):
+        """Mastodon answers 403 for a suspended or being-deleted account and still delivers its Delete:
+        401 as before, followers kept, but logged at INFO (a warning for every such Delete is noise)."""
+        for name in ("_last_fetch_status", "_recent_signatures"):
+            p = patch.object(activitypub, name, activitypub.TTLCache())
+            p.start()
+            self.addCleanup(p.stop)
+        token = "deltok403403"
+        database.add_catalog_channel(chat_id=116, name="Del403", description="", member_count=1, invite_link="", token=token)
+        actor_id = "https://mastodon.example/users/suspended"
+        database.add_ap_follower(token, actor_id, f"{actor_id}/inbox")
+        body_bytes = json.dumps({"id": f"{actor_id}#delete", "type": "Delete", "actor": actor_id,
+                                 "object": actor_id}).encode("utf-8")
+        digest_b64 = base64.b64encode(hashlib.sha256(body_bytes).digest()).decode("ascii")
+        req = MagicMock()
+        req.match_info = {}
+        req.path = req.raw_path = "/inbox"
+        req.method = "POST"
+        req.headers = {
+            "Host": "dc.gluek.info", "Date": email.utils.formatdate(usegmt=True),
+            "Digest": f"SHA-256={digest_b64}",
+            "Signature": f'keyId="{actor_id}#main-key",algorithm="rsa-sha256",headers="(request-target) host date digest",signature="x"'}
+        req.read = AsyncMock(return_value=body_bytes)
+
+        async def fetch(actor, use_cache=True, **kwargs):
+            activitypub._last_fetch_status[actor] = (time.time() + 3600, 403)
+            return None
+
+        with patch("activitypub.resolve_public_key", new_callable=AsyncMock) as mock_resolve, \
+                patch("activitypub.fetch_remote_actor", new=fetch), \
+                patch.object(pw_ap_routes.config.logger, "warning") as warn, \
+                patch.object(pw_ap_routes.config.logger, "info") as info:
+            mock_resolve.return_value = (None, None)
+            resp = asyncio.run(pw_ap_routes.handle_ap_inbox(req))
+        self.assertEqual(resp.status, 401)
+        self.assertEqual(database.get_ap_followers_count(token), 1)
+        self.assertFalse([c for c in warn.call_args_list if "Could not resolve" in str(c)])
+        self.assertTrue([c for c in info.call_args_list if "unavailable AP actor" in str(c)])
+
     def test_delete_of_another_object_never_removes_followers(self):
         actor_id = "https://remote.social/ap/users/1"
         with patch("activitypub.fetch_remote_actor", new_callable=AsyncMock) as mock_fetch:

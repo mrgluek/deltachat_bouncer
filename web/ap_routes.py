@@ -163,7 +163,13 @@ async def handle_ap_inbox(request):
             config.logger.info(f"Delete from gone AP actor {activity_actor} (HTTP 410), "
                                f"removed {removed} follower record(s)")
             return web.Response(status=202, text="Accepted")
-        config.logger.warning(f"Could not resolve remote actor public key for {key_id}")
+        # Mastodon answers 403 for a suspended account and for one that is being deleted, and then sends
+        # its Delete anyway. Nothing is removed (only 410 proves it), but it is not a warning-worthy event.
+        if act_type == "Delete" and activitypub.get_last_fetch_status(activity_actor.split('#')[0]) in (403, 404):
+            config.logger.info(f"Delete from unavailable AP actor {activity_actor} (HTTP "
+                               f"{activitypub.get_last_fetch_status(activity_actor.split('#')[0])}), not verifiable, refused")
+        else:
+            config.logger.warning(f"Could not resolve remote actor public key for {key_id}")
         return web.Response(status=401, text="Could not resolve remote actor public key")
 
     # Verify key ownership by actor (prevent cross-actor signature forgery on same host)

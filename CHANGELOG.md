@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.58.2] - 2026-12-01
+
+### Changed
+- A Delete from a Fediverse account whose own server answers HTTP 403 or 404 for its actor (Mastodon answers 403 for a suspended account or one being deleted, and still delivers that account's Delete) is logged at INFO ("Delete from unavailable AP actor") instead of WARNING "Could not resolve remote actor public key". The answer is unchanged: 401, no follower is removed (only HTTP 410 Gone proves an account is gone). Nothing else changed: since 2.57.2 no signature check, key fetch or follower pruning became stricter; the 403 is the remote server's own answer to our signed GET. Load: one dictionary lookup in an in-memory cache on a path that already failed; no new query or fetch.
+
 ## [2.58.1] - 2026-11-30
 
 ### Changed (data is deleted)
