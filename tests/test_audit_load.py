@@ -396,22 +396,91 @@ class TestActivityPub(unittest.TestCase):
         finally:
             cleanup()
 
-    def test_failed_key_fetch_is_cached(self):
+    def _fetch_twice(self, answer, url="https://dead.example/users/x"):
+        """Two fetches of one actor through the real fetch path with a fake session; returns the GETs
+        that went out for each and the data of the second."""
         import activitypub
-        calls = []
+        from tests import apfetchkit as k
+        session = k.FakeSession({url: answer})
+        cm1, cm2 = k.patched(session)
+        with cm1, cm2:
+            async def run():
+                first = await activitypub.fetch_remote_actor(url)
+                n1 = len(session.calls)
+                second = await activitypub.fetch_remote_actor(url)
+                return first, n1, second, len(session.calls) - n1
+            return asyncio.run(run())
 
-        async def inner(actor_id, use_cache, sign_as_token, base_url):
-            calls.append(actor_id)
-            return None
+    def test_definitive_failures_are_cached_and_transient_ones_are_not(self):
+        # 403, 404, 410: the next fetch within the TTL makes no network call
+        for status in (403, 404, 410):
+            with self.subTest(answer=status):
+                _, n1, second, n2 = self._fetch_twice(status)
+                self.assertEqual((n1, n2, second), (1, 0, None))
+        # 5xx, other statuses, timeout, connection error: asked again on the next fetch
+        for answer in (500, 502, 503, 429, 401, "timeout", "conn"):
+            with self.subTest(answer=answer):
+                _, n1, second, n2 = self._fetch_twice(answer)
+                self.assertEqual((n1, n2), (1, 1), "a transient failure was served from the failure cache")
 
-        async def run():
-            for _ in range(5):
-                await activitypub.fetch_remote_actor("https://dead.example/users/x")
-            await activitypub.fetch_remote_actor("https://dead.example/users/x", use_cache=False)
-        activitypub._failed_fetches.clear()
-        with patch.object(activitypub, "_fetch_remote_actor", inner), patch.object(activitypub, "_http_session", object()):
-            asyncio.run(run())
-        self.assertEqual(len(calls), 2)  # one for the five cached asks, one that asked for a fresh answer
+    def test_actor_recovers_right_after_a_transient_failure(self):
+        for first in (500, "timeout", "conn"):
+            with self.subTest(first=first):
+                data, n1, second, n2 = self._fetch_twice([first, 200])
+                self.assertIsNone(data)
+                self.assertIsNotNone(second)  # the next POST from this actor can be verified
+                self.assertEqual(n2, 1)
+
+    def test_failure_cache_is_one_entry_for_actor_and_key_url(self):
+        import activitypub
+        from tests import apfetchkit as k
+        actor = "https://gone.example/users/x"
+        session = k.FakeSession({actor: 403})
+        cm1, cm2 = k.patched(session)
+        with cm1, cm2:
+            async def run():
+                await activitypub.fetch_remote_actor(actor)
+                await activitypub.fetch_remote_actor(actor + "#main-key")
+                return await activitypub.resolve_public_key(actor + "#main-key")
+            res = asyncio.run(run())
+        self.assertEqual(res, (None, None))
+        self.assertEqual(len(session.calls), 1)  # the "#main-key" try is the same GET and is not repeated
+
+    def test_key_resolution_tries_the_key_url_again_after_a_transient_failure_only(self):
+        import activitypub
+        from tests import apfetchkit as k
+        for answer, expected in ((500, 2), ("timeout", 2), ("conn", 2), (403, 1), (404, 1), (410, 1)):
+            with self.subTest(answer=answer):
+                actor = "https://h.example/users/x"
+                session = k.FakeSession({actor: answer})
+                cm1, cm2 = k.patched(session)
+                with cm1, cm2:
+                    asyncio.run(activitypub.resolve_public_key(actor + "#main-key"))
+                self.assertEqual(len(session.calls), expected)
+
+    def test_inbox_burst_from_150_failing_actors_bounds_outbound_fetches(self):
+        from tests import apfetchkit as k
+        cleanup = lk.fresh_database()
+        try:
+            per_round, statuses, total, session = k.burst(actors=150, posts=3)
+        finally:
+            cleanup()
+        definitive = [u for u, b in session.behaviours.items() if b in (403, 404, 410)]
+        transient = [u for u in session.behaviours if u not in definitive]
+        self.assertEqual((len(definitive), len(transient)), (75, 75))
+        # first POST: 1 GET from a definitive actor (one entry for actor and "#main-key", and the Delete
+        # check reuses it), 3 from a transient one (actor, "#main-key", the Delete check)
+        self.assertLessEqual(per_round[0], 75 * 1 + 75 * 3)
+        # a repeat POST: 0 GETs from a definitive actor, still at most 3 from a transient one
+        self.assertLessEqual(per_round[1], 75 * 3)
+        self.assertLessEqual(per_round[2], 75 * 3)
+        for url in definitive:
+            self.assertLessEqual(session.calls.count(url), 1, "a definitive failure was fetched again")
+        for url in transient:
+            self.assertLessEqual(session.calls.count(url), 3 * 3)
+        # Delete from a 403/404/410 actor is accepted, from a transient failure it is refused
+        self.assertEqual(sorted(set(statuses)), [202, 401])
+        self.assertEqual(statuses.count(202), 75 * 3)
 
     def test_actor_documents_are_small(self):
         import activitypub

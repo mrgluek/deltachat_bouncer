@@ -960,20 +960,37 @@ def get_last_fetch_status(url: str) -> int | None:
     return hit[1] if hit else None
 
 
-_failed_fetches = TTLCache(max_entries=2048)  # actor url -> (expires_at,): a fetch that failed
+_failed_fetches = TTLCache(max_entries=2048)  # actor url without fragment -> (expires_at, status)
+# Only these answers are cached: the actor's own server said it is suspended, deleted or unknown.
+# A 5xx, another status, a timeout or a connection error is transient and is asked again next time.
+DEFINITIVE_FAILURE_STATUSES = (403, 404, 410)
+
+
+def _cached_failure_status(actor_id: str) -> int | None:
+    """Definitive HTTP status of a recent failed fetch of this actor URL, if one is cached."""
+    if AP_FAILED_FETCH_TTL <= 0:
+        return None
+    hit = _failed_fetches.get(actor_id.split('#')[0])
+    return hit[1] if hit else None
 
 
 async def fetch_remote_actor(actor_id: str, use_cache: bool = True,
                              sign_as_token: str | None = None,
                              base_url: str | None = None) -> dict | None:
-    # A fetch that failed is not repeated for AP_FAILED_FETCH_TTL seconds: a forged signature naming a
-    # slow or dead host used to make two or three signed GETs every time it was sent
-    if use_cache and AP_FAILED_FETCH_TTL > 0 and _failed_fetches.get(actor_id):
+    # A 403, 404 or 410 is not asked again for AP_FAILED_FETCH_TTL seconds: a forged signature naming
+    # such an actor used to make two or three signed GETs every time it was sent. The fragment of a
+    # keyId is not sent, so "actor" and "actor#main-key" are one entry.
+    if use_cache and _cached_failure_status(actor_id) is not None:
         return None
+    # The status below must be the answer to this very request, not one left from an earlier fetch
+    _last_fetch_status.pop(actor_id, None)
+    _last_fetch_status.pop(actor_id.split('#')[0], None)
     async with _get_fetch_semaphore():
         data = await _fetch_remote_actor(actor_id, use_cache, sign_as_token, base_url)
-    if data is None and use_cache and AP_FAILED_FETCH_TTL > 0 and _http_session is not None:
-        _failed_fetches[actor_id] = (time.time() + AP_FAILED_FETCH_TTL,)
+    if data is None and use_cache and AP_FAILED_FETCH_TTL > 0:
+        status = get_last_fetch_status(actor_id)
+        if status in DEFINITIVE_FAILURE_STATUSES:
+            _failed_fetches[actor_id.split('#')[0]] = (time.time() + AP_FAILED_FETCH_TTL, status)
     return data
 
 
@@ -1042,6 +1059,9 @@ async def _fetch_remote_actor(actor_id: str, use_cache: bool = True,
                                 return None
                     except Exception as e:
                         logger.warning(f"Error retrying signed GET for {actor_id}: {e}")
+                        # The retry gave no answer: the first status is not definitive any more
+                        _last_fetch_status.pop(actor_id, None)
+                        _last_fetch_status.pop(fetch_url, None)
                         return None
 
             if resp.status != 200:
@@ -1058,6 +1078,13 @@ async def _fetch_remote_actor(actor_id: str, use_cache: bool = True,
         return None
 
 
+def delete_targets_actor(actor_id: str, deleted_object=None) -> bool:
+    """True when a Delete from actor_id is a Delete of that actor itself (not of some other object)."""
+    if isinstance(deleted_object, dict):
+        deleted_object = deleted_object.get('id') or deleted_object.get('url')
+    return deleted_object in (None, '', actor_id)
+
+
 async def is_actor_gone(actor_id: str, deleted_object=None) -> bool:
     """True when the actor deleted itself and its own server answers HTTP 410 Gone for it.
 
@@ -1065,11 +1092,14 @@ async def is_actor_gone(actor_id: str, deleted_object=None) -> bool:
     gone too). So that nobody can remove another actor's followers with a forged Delete, the
     answer is not taken from the sender's key URL but from our own request for the actor URL:
     a live actor answers 200 (or 403 / 404 / 5xx), and then nothing is removed."""
-    if isinstance(deleted_object, dict):
-        deleted_object = deleted_object.get('id') or deleted_object.get('url')
-    if deleted_object not in (None, '', actor_id):
+    if not delete_targets_actor(actor_id, deleted_object):
         return False  # a Delete of some other object proves nothing about the actor
     actor_id = actor_id.split('#')[0]
+    cached = _cached_failure_status(actor_id)
+    if cached is not None:
+        # Our own answer from the last AP_FAILED_FETCH_TTL seconds: no new request for a repeated Delete
+        _last_fetch_status[actor_id] = (time.time() + 3600, cached)
+        return cached == 410
     _last_fetch_status.pop(actor_id, None)  # only the answer to this very request counts
     await fetch_remote_actor(actor_id, use_cache=False)
     return get_last_fetch_status(actor_id) == 410
@@ -1104,7 +1134,8 @@ async def resolve_public_key(key_id: str, sign_as_token: str | None = None,
     # Try fetching key_id directly (without fragment)
     fetch_url = actor_id
     data = await fetch_remote_actor(fetch_url, sign_as_token=sign_as_token, base_url=base_url)
-    if not data and fetch_url != key_id:
+    # The same URL answered 403/404/410 a moment ago: asking again for "#main-key" is the same GET
+    if not data and fetch_url != key_id and _cached_failure_status(fetch_url) is None:
         data = await fetch_remote_actor(key_id, sign_as_token=sign_as_token, base_url=base_url)
 
     if not data or not isinstance(data, dict):
