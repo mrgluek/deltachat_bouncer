@@ -956,15 +956,16 @@ class TestActivityPub(unittest.TestCase):
                     self.assertEqual(resp.status, 401)
                     self.assertEqual(database.get_ap_followers_count(token), 1)
 
-        # Our own request for the actor: only 410 Gone from the actor's server counts
-        for status in (200, 403, 404, 500):
+        # Our own request for the actor: only 410 Gone from the actor's server removes followers.
+        # 403/404 are accepted and ignored (202, follower stays), anything else is not verifiable (401)
+        for status, expected in ((200, 401), (403, 202), (404, 202), (500, 401)):
             with self.subTest(actor_status=status):
                 activitypub.reset_signature_replay_cache()
                 with patch("activitypub.resolve_public_key", new_callable=AsyncMock) as mock_resolve, \
                         patch("activitypub.fetch_remote_actor", new=actor_answers(status)):
                     mock_resolve.return_value = (None, None)
                     resp = asyncio.run(pw_ap_routes.handle_ap_inbox(req))
-                    self.assertEqual(resp.status, 401)
+                    self.assertEqual(resp.status, expected)
                     self.assertEqual(database.get_ap_followers_count(token), 1)
 
         # No answer at all (unsafe URL, no session, timeout): a stale status must not count
@@ -986,6 +987,101 @@ class TestActivityPub(unittest.TestCase):
             resp = asyncio.run(pw_ap_routes.handle_ap_inbox(req))
             self.assertEqual(resp.status, 202)
             self.assertEqual(database.get_ap_followers_count(token), 0)
+
+    def _signed_post(self, actor_id, act_type="Delete", obj=None, target=None):
+        from tests import apfetchkit as k
+        req = k.make_request(actor_id, act_type=act_type, obj=obj)
+        if target:
+            body = json.dumps({"id": f"{actor_id}#f", "type": act_type, "actor": actor_id,
+                               "object": f"https://dc.gluek.info/c/{target}"}).encode()
+            digest = base64.b64encode(hashlib.sha256(body).digest()).decode("ascii")
+            req.headers["Digest"] = f"SHA-256={digest}"
+            req.read = AsyncMock(return_value=body)
+        return req
+
+    def test_delete_from_403_or_404_actor_is_accepted_and_ignored(self):
+        """Mastodon answers 403 for a suspended or being-deleted account and still delivers its Delete:
+        202 so that the sender stops retrying; nothing is removed (only 410 proves it), logged at INFO."""
+        from tests import apfetchkit as k
+        activitypub.reset_signature_replay_cache()
+        token = "deltok403403"
+        database.add_catalog_channel(chat_id=116, name="Del403", description="", member_count=1, invite_link="", token=token)
+        for status in (403, 404):
+            with self.subTest(status=status):
+                activitypub.reset_signature_replay_cache()
+                actor_id = f"https://mastodon.example/users/s{status}"
+                database.add_ap_follower(token, actor_id, f"{actor_id}/inbox")
+                before = database.get_ap_followers_count(token)
+                session = k.FakeSession({actor_id: status})
+                cm1, cm2 = k.patched(session)
+                with cm1, cm2, patch.object(pw_ap_routes.config.logger, "warning") as warn, \
+                        patch.object(pw_ap_routes.config.logger, "info") as info:
+                    resp = asyncio.run(pw_ap_routes.handle_ap_inbox.__wrapped__(k.make_request(actor_id)))
+                self.assertEqual(resp.status, 202)
+                self.assertEqual(database.get_ap_followers_count(token), before)
+                self.assertFalse([c for c in warn.call_args_list if "Could not resolve" in str(c)])
+                self.assertTrue([c for c in info.call_args_list
+                                 if "unavailable AP actor" in str(c) and "accepted and ignored" in str(c)])
+
+    def test_unverifiable_activity_from_403_actor_still_gets_401(self):
+        from tests import apfetchkit as k
+        activitypub.reset_signature_replay_cache()
+        token = "follow40303"[:12].ljust(12, "x")
+        database.add_catalog_channel(chat_id=117, name="Fol403", description="", member_count=1, invite_link="", token=token)
+        actor_id = "https://mastodon.example/users/suspended2"
+        # Follow, Undo and a Delete of some other object are all refused
+        for act_type, obj in (("Follow", None), ("Undo", None), ("Delete", "https://mastodon.example/users/other")):
+            with self.subTest(type=act_type, obj=obj):
+                activitypub.reset_signature_replay_cache()
+                session = k.FakeSession({actor_id: 403})
+                cm1, cm2 = k.patched(session)
+                req = self._signed_post(actor_id, act_type=act_type, obj=obj, target=token if obj is None else None)
+                with cm1, cm2:
+                    resp = asyncio.run(pw_ap_routes.handle_ap_inbox.__wrapped__(req))
+                self.assertEqual(resp.status, 401)
+
+    def test_delete_whose_fetch_failed_transiently_still_gets_401(self):
+        from tests import apfetchkit as k
+        for answer in (500, 503, 429, "timeout", "conn"):
+            with self.subTest(answer=answer):
+                activitypub.reset_signature_replay_cache()
+                actor_id = f"https://flaky.example/users/{answer}"
+                session = k.FakeSession({actor_id: answer})
+                cm1, cm2 = k.patched(session)
+                with cm1, cm2:
+                    resp = asyncio.run(pw_ap_routes.handle_ap_inbox.__wrapped__(k.make_request(actor_id)))
+                self.assertEqual(resp.status, 401)
+
+    def test_stale_403_does_not_turn_a_later_timeout_into_202(self):
+        """The status of an earlier fetch must not count when this POST's fetch gave no answer."""
+        from tests import apfetchkit as k
+        actor_id = "https://flaky.example/users/stale"
+        session = k.FakeSession({actor_id: "timeout"})
+        cm1, cm2 = k.patched(session)
+        with cm1, cm2:
+            activitypub._last_fetch_status[actor_id] = (time.time() + 3600, 403)
+            resp = asyncio.run(pw_ap_routes.handle_ap_inbox.__wrapped__(k.make_request(actor_id)))
+        self.assertEqual(resp.status, 401)
+
+    def test_repeated_delete_from_410_actor_removes_followers_without_a_new_fetch(self):
+        from tests import apfetchkit as k
+        token = "deltok410410"
+        database.add_catalog_channel(chat_id=118, name="Del410", description="", member_count=1, invite_link="", token=token)
+        actor_id = "https://gone.example/users/g"
+        database.add_ap_follower(token, actor_id, f"{actor_id}/inbox")
+        session = k.FakeSession({actor_id: 410})
+        cm1, cm2 = k.patched(session)
+        activitypub.reset_signature_replay_cache()
+        with cm1, cm2:
+            first = asyncio.run(pw_ap_routes.handle_ap_inbox.__wrapped__(k.make_request(actor_id)))
+            self.assertEqual(database.get_ap_followers_count(token), 0)
+            n = len(session.calls)
+            database.add_ap_follower(token, actor_id, f"{actor_id}/inbox")
+            activitypub.reset_signature_replay_cache()
+            second = asyncio.run(pw_ap_routes.handle_ap_inbox.__wrapped__(k.make_request(actor_id, n=1)))
+        self.assertEqual((first.status, second.status), (202, 202))
+        self.assertEqual(len(session.calls), n)
+        self.assertEqual(database.get_ap_followers_count(token), 0)
 
     def test_delete_of_another_object_never_removes_followers(self):
         actor_id = "https://remote.social/ap/users/1"
