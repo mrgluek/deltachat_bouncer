@@ -27,7 +27,7 @@ def main(argv):
     cleanup = lk.fresh_database()
     try:
         t = time.process_time()
-        per_round, statuses, total, session = k.burst(actors, posts)
+        per_round, statuses, total, session = k.burst(actors, posts, signed=True)
         cpu = time.process_time() - t
     finally:
         cleanup()

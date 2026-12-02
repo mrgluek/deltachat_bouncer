@@ -8,6 +8,7 @@ import base64
 import email.utils
 import hashlib
 import json
+from contextlib import ExitStack
 from unittest.mock import AsyncMock, MagicMock, patch
 
 ACTOR_JSON = {"id": "x", "publicKey": {"id": "x#main-key", "publicKeyPem": "PEM"}}
@@ -61,15 +62,24 @@ class FakeSession:
         return _Get(b, url)
 
 
-def patched(session):
-    """Context managers that make activitypub use the fake session and no default signing key."""
+def patched(session, signed=False):
+    """Context managers that make activitypub use the fake session. signed=False: no default signing
+    key, so a 401/403 answer is not retried. signed=True: production, where the shared inbox has a
+    default channel key and a 401/403 answer is retried once with a signed GET."""
     import activitypub
     activitypub._failed_fetches.clear()
     activitypub._last_fetch_status.clear()
     activitypub._remote_actor_cache.clear()
     activitypub._fetch_semaphore = None
-    return (patch.object(activitypub, "_http_session", session),
-            patch.object(activitypub, "_get_default_signing_info", return_value=None))
+    if not signed:
+        return (patch.object(activitypub, "_http_session", session),
+                patch.object(activitypub, "_get_default_signing_info", return_value=None))
+    both = ExitStack()
+    both.enter_context(patch.object(activitypub, "_get_default_signing_info",
+                                    return_value=("tok", "https://dc.gluek.info")))
+    both.enter_context(patch.object(activitypub, "get_or_create_actor_keys", return_value=("PRIV", "PUB")))
+    both.enter_context(patch.object(activitypub, "sign_headers", return_value={"Signature": "s"}))
+    return patch.object(activitypub, "_http_session", session), both
 
 
 def make_request(actor_id, act_type="Delete", obj=None, n=0):
@@ -98,7 +108,7 @@ async def post(actor_id, **kw):
     return resp.status
 
 
-def burst(actors=150, posts=3, act_type="Delete"):
+def burst(actors=150, posts=3, act_type="Delete", kinds=None, signed=False):
     """`actors` distinct actors, half answering a definitive failure (403/404/410 in turn) and half a
     transient one (500, timeout, connection error in turn); `posts` POSTs from each.
     Returns (gets per POST round, statuses seen, session calls total)."""
@@ -106,10 +116,13 @@ def burst(actors=150, posts=3, act_type="Delete"):
     transient = [500, "timeout", "conn"]
     behaviours = {}
     for i in range(actors):
+        if kinds:
+            behaviours[f"https://h{i}.example/users/a"] = kinds
+            continue
         kind = definitive if i % 2 == 0 else transient
         behaviours[f"https://h{i}.example/users/a"] = kind[(i // 2) % 3]
     session = FakeSession(behaviours)
-    cm1, cm2 = patched(session)
+    cm1, cm2 = patched(session, signed=signed)
     statuses = []
     per_round = []
     with cm1, cm2:

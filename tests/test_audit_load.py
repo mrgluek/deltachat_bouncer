@@ -482,6 +482,26 @@ class TestActivityPub(unittest.TestCase):
         self.assertEqual(sorted(set(statuses)), [202, 401])
         self.assertEqual(statuses.count(202), 75 * 3)
 
+    def test_signed_retry_burst_bounds_gets_for_403_and_401_actors(self):
+        """Production has a default channel key, so a 401/403 answer is retried once with a signed GET."""
+        from tests import apfetchkit as k
+        cleanup = lk.fresh_database()
+        try:
+            r403, s403, _, sess403 = k.burst(actors=150, posts=3, kinds=403, signed=True)
+            r404, _, _, _ = k.burst(actors=150, posts=3, kinds=404, signed=True)
+            r401, s401, _, sess401 = k.burst(actors=150, posts=3, kinds=401, signed=True)
+        finally:
+            cleanup()
+        # 403 (definitive): first POST 2 GETs (the GET and its signed retry), repeats within the TTL 0
+        self.assertEqual(r403, [150 * 2, 0, 0])
+        self.assertEqual(set(s403), {202})
+        self.assertEqual(r404, [150, 0, 0])
+        # 401 is not definitive: not cached, still 401; a Delete costs 3 fetches x 2 GETs = 6 per POST
+        self.assertEqual(r401, [150 * 6, 150 * 6, 150 * 6])
+        self.assertEqual(set(s401), {401})
+        for url in sess401.behaviours:
+            self.assertLessEqual(sess401.calls.count(url), 3 * 6)
+
     def test_actor_documents_are_small(self):
         import activitypub
         self.assertLessEqual(activitypub.REMOTE_JSON_MAX_BYTES, 64 * 1024)
