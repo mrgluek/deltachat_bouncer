@@ -19,6 +19,7 @@ import dc_helpers
 import moderation
 import relay_notes
 import state
+import verdict
 import web.routes
 
 @config.dc_cli.on(events.NewMessage(command="/initadmin"))
@@ -719,6 +720,9 @@ def help_command(bot, accid, event):
         help_text += "/cmreport <on/off> — Toggle monitoring alerts (messages and calls) in this chat\n"
         help_text += "/cmcallskip [server] — Exclude a server from call monitoring (no arg: list)\n"
         help_text += "/cmcallunskip <server> — Put a server back into call monitoring\n"
+        help_text += "/addsource <link> token=<token> [name] — Pair with an Uptime node (verdicts: unreachable from this bot only)\n"
+        help_text += "/sources — Paired Uptime nodes (state, last answer)\n"
+        help_text += "/rmsource <name|key digits> — Remove a paired Uptime node\n"
         help_text += "/meets [on|off] — Voice meetings switch (off by default, CPU-heavy)\n"
         help_text += "/meetclose <id> — Close any meeting to free its places (ids from /meets)\n"
         help_text += "/radioadd <url> [name] — Add a meeting radio station (stream URL)\n"
@@ -1008,7 +1012,17 @@ def _relays_work(bot, accid, msg, now):
                     by_relay.setdefault(domain, []).append((contact_id, name))
         unreachable = sorted(by_relay.items(), key=lambda kv: (down[kv[0]]["went_down_at"], kv[0]))
 
-        if not found_users and not unreachable:
+        # Block 1b: relays this bot cannot reach but other regions can (Uptime verdict), one read for all.
+        # The wording never says the relay is down.
+        elsewhere_rows = relay_notes.unreachable_domains(all_domains, now)
+        by_elsewhere = {}
+        for contact_id, name, doms in members:
+            for domain in doms:
+                if domain in elsewhere_rows and domain not in down:
+                    by_elsewhere.setdefault(domain, []).append((contact_id, name))
+        elsewhere = sorted(by_elsewhere.items(), key=lambda kv: (elsewhere_rows[kv[0]]["since"] or 0, kv[0]))
+
+        if not found_users and not unreachable and not elsewhere:
             dc_helpers._send(bot, accid, msg.chat_id,
                              "✅ No group members with unreachable relays or public Russian mail providers found.")
             return
@@ -1028,6 +1042,20 @@ def _relays_work(bot, accid, msg, now):
                 block += f"  {names}" + (f" and {more} more" if more > 0 else "") + "\n"
             if len(unreachable) > relay_notes.LIST_RELAYS:
                 block += f"…and {len(unreachable) - relay_notes.LIST_RELAYS} more relays\n"
+            blocks.append(block)
+
+        if elsewhere:
+            block = f"🟠 **Not reachable from this bot, up elsewhere ({len(elsewhere)}):** other regions reach them\n\n"
+            for domain, people in elsewhere[:relay_notes.LIST_RELAYS]:
+                row = elsewhere_rows[domain]
+                up, total = verdict.regions_up(row)
+                quorum = f", quorum {up}/{total} regions" if total else ""
+                block += f"• `{domain}`, unreachable here for {relay_notes.format_duration(now - (row['since'] or now))}{quorum}\n"
+                names = ", ".join(f"/contact{cid} **{name}**" for cid, name in people[:relay_notes.LIST_NAMES])
+                more = len(people) - relay_notes.LIST_NAMES
+                block += f"  {names}" + (f" and {more} more" if more > 0 else "") + "\n"
+            if len(elsewhere) > relay_notes.LIST_RELAYS:
+                block += f"…and {len(elsewhere) - relay_notes.LIST_RELAYS} more relays\n"
             blocks.append(block)
 
         if found_users:

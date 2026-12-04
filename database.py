@@ -651,6 +651,37 @@ def init_db():
                 added_at REAL
             )
         ''')
+        # Uptime quorum verdicts (verdict.py): bound Uptime nodes, and per relay the third state
+        # "unreachable from this node, reachable from other regions" (kind: cmping / cmcall)
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS uptime_sources (
+                fingerprint TEXT PRIMARY KEY,
+                addr TEXT,
+                name TEXT,
+                chat_id INTEGER,
+                state TEXT,
+                bound_at INTEGER,
+                last_ok_at INTEGER,
+                fail_streak INTEGER DEFAULT 0,
+                last_error TEXT,
+                version TEXT,
+                caps TEXT,
+                node_name TEXT
+            )
+        ''')
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS cmping_verdicts (
+                host TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'cmping',
+                state TEXT,
+                since INTEGER,
+                checked_at INTEGER,
+                source TEXT,
+                detail TEXT,
+                streak INTEGER DEFAULT 0,
+                PRIMARY KEY (host, kind)
+            )
+        ''')
         # CMCall monitor: down/degraded episodes and their alert messages
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS cmcall_events (
@@ -3134,3 +3165,103 @@ def delete_faq_entry(chat_id: int, tag: str) -> dict | None:
             return None
         cursor.execute("DELETE FROM faq_entries WHERE chat_id = ? AND tag = ?", (chat_id, tag))
     return dict(zip(_FAQ_COLUMNS, row))
+
+
+# ── Uptime quorum verdicts (verdict.py) ──────────────────────────────────────
+
+_UPTIME_SOURCE_COLS = ("fingerprint", "addr", "name", "chat_id", "state", "bound_at", "last_ok_at",
+                       "fail_streak", "last_error", "version", "caps", "node_name")
+_VERDICT_COLS = ("host", "kind", "state", "since", "checked_at", "source", "detail", "streak")
+
+
+def add_uptime_source(fingerprint: str, addr: str, name: str, chat_id: int, now: int = None):
+    """A source waiting for its handshake ('pending'); replaces an older row of the same key."""
+    with _writer_transaction() as conn:
+        conn.cursor().execute(
+            "INSERT OR REPLACE INTO uptime_sources (fingerprint, addr, name, chat_id, state, bound_at, fail_streak) "
+            "VALUES (?, ?, ?, ?, 'pending', ?, 0)",
+            (fingerprint, addr, name, chat_id, int(now if now is not None else time.time())))
+
+
+def get_uptime_sources() -> list[dict]:
+    """All sources (pending and bound), oldest first, in one query."""
+    with _reader_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(f"SELECT {', '.join(_UPTIME_SOURCE_COLS)} FROM uptime_sources ORDER BY bound_at ASC, fingerprint ASC")
+        return [dict(zip(_UPTIME_SOURCE_COLS, r)) for r in cursor.fetchall()]
+
+
+def bind_uptime_source(fingerprint: str, caps: str, version: str, node_name: str, now: int = None) -> bool:
+    now = int(now if now is not None else time.time())
+    with _writer_transaction() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE uptime_sources SET state = 'bound', caps = ?, version = ?, node_name = ?, bound_at = ?, "
+            "last_ok_at = ?, fail_streak = 0, last_error = NULL WHERE fingerprint = ? AND state = 'pending'",
+            (caps, version, node_name, now, now, fingerprint))
+        return cursor.rowcount > 0
+
+
+def remove_uptime_source(fingerprint: str) -> bool:
+    with _writer_transaction() as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM uptime_sources WHERE fingerprint = ?", (fingerprint,))
+        return cursor.rowcount > 0
+
+
+def set_uptime_source_error(fingerprint: str, error: str):
+    with _writer_transaction() as conn:
+        conn.cursor().execute("UPDATE uptime_sources SET last_error = ? WHERE fingerprint = ?", (error, fingerprint))
+
+
+def record_uptime_source_results(results: list[tuple[str, bool, str | None]], now: int = None) -> dict[str, int]:
+    """One write for the sources of a request: (fingerprint, answered, error). An answer resets the
+    failure streak, anything else adds one. Returns {fingerprint: new fail_streak}."""
+    now = int(now if now is not None else time.time())
+    streaks = {}
+    if not results:
+        return streaks
+    with _writer_transaction() as conn:
+        cursor = conn.cursor()
+        for fp, ok, error in results:
+            if ok:
+                cursor.execute("UPDATE uptime_sources SET last_ok_at = ?, fail_streak = 0, last_error = NULL "
+                               "WHERE fingerprint = ?", (now, fp))
+            else:
+                cursor.execute("UPDATE uptime_sources SET fail_streak = COALESCE(fail_streak, 0) + 1, last_error = ? "
+                               "WHERE fingerprint = ?", (error, fp))
+            cursor.execute("SELECT fail_streak FROM uptime_sources WHERE fingerprint = ?", (fp,))
+            row = cursor.fetchone()
+            if row:
+                streaks[fp] = row[0] or 0
+    return streaks
+
+
+def set_cmping_verdicts_many(rows: list[dict], delete: list[tuple[str, str]] = ()):
+    """Insert or replace verdict rows and delete others ((host, kind) pairs) in ONE write.
+    Row keys: _VERDICT_COLS (missing ones are None / 0)."""
+    if not rows and not delete:
+        return
+    data = [(r["host"], r.get("kind", "cmping"), r.get("state"), r.get("since"), r.get("checked_at"),
+             r.get("source"), r.get("detail"), r.get("streak", 0)) for r in rows]
+    with _writer_transaction() as conn:
+        cursor = conn.cursor()
+        if delete:
+            cursor.executemany("DELETE FROM cmping_verdicts WHERE host = ? AND kind = ?", list(delete))
+        if data:
+            cursor.executemany(
+                "INSERT OR REPLACE INTO cmping_verdicts (host, kind, state, since, checked_at, source, detail, streak) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", data)
+
+
+def get_cmping_verdicts() -> list[dict]:
+    """Every verdict row (both kinds) in one query."""
+    with _reader_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(f"SELECT {', '.join(_VERDICT_COLS)} FROM cmping_verdicts")
+        return [dict(zip(_VERDICT_COLS, r)) for r in cursor.fetchall()]
+
+
+def clear_cmping_verdicts():
+    with _writer_transaction() as conn:
+        conn.cursor().execute("DELETE FROM cmping_verdicts")

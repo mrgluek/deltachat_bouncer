@@ -27,6 +27,7 @@ import database
 import dc_helpers
 import relaygeo
 import state
+import verdict
 
 MIN_DOWN_SECONDS = int(os.getenv("RELAY_NOTE_MIN_DOWN_SECONDS", "14400"))
 NOTE_INTERVAL_SECONDS = 6 * 3600        # a relay that is down: at most one note per 6 h
@@ -169,6 +170,14 @@ def down_domains(domains, now=None, min_down=0) -> dict:
                 continue
         result[d] = ev
     return result
+
+
+def unreachable_domains(domains, now=None) -> dict:
+    """{domain: verdict row} of these domains that this bot cannot reach but other regions can (Uptime
+    verdict, see verdict.py). One query for all; none with the verdict flag off. These relays are healthy
+    for the incident logic, so they are never in down_domains()."""
+    rows = verdict.read_rows(now).get("cmping", {})
+    return {d: rows[d] for d in set(domains) if d in rows}
 
 
 def format_duration(seconds) -> str:

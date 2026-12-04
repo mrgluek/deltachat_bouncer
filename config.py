@@ -44,7 +44,7 @@ logger = logging.getLogger("bouncer_bot")
 if os.environ.get("CALL_DEBUG_LOG", "").strip().lower() not in ("1", "true", "yes", "on"):
     for _webrtc_logger in ("aioice", "aiortc"):
         logging.getLogger(_webrtc_logger).setLevel(logging.WARNING)
-VERSION = "2.58.2"
+VERSION = "2.59.0"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -338,6 +338,15 @@ CMCALL_MONITOR_DURATION = int(os.environ.get("CMCALL_MONITOR_DURATION", "5"))  #
 CMCALL_DEGRADED_LOSS_PCT = float(os.environ.get("CMCALL_DEGRADED_LOSS_PCT", "10"))
 CMCALL_NOTICES = os.environ.get("CMCALL_NOTICES", "1").strip().lower() in ("1", "true", "yes", "on")
 CMCALL_ALERTS = os.environ.get("CMCALL_ALERTS", "0").strip().lower() in ("1", "true", "yes", "on")
+
+# Quorum verdicts from a paired Uptime node (verdict.py): off until the owner turns it on. With the flag off,
+# or with no bound source, the monitors work exactly as without it.
+VERDICT_ENABLED = _env_flag("UPTIME_VERDICT", "0")
+VERDICT_DEADLINE = max(10, min(600, int(os.environ.get("VERDICT_DEADLINE", "120"))))  # seconds to wait for an answer
+VERDICT_CHECKS = [c for c in (x.strip() for x in os.environ.get("VERDICT_CHECKS", "imaps993,smtps465").split(","))
+                  if c in ("smtp25", "smtps465", "tcp587", "imaps993", "tcp443")][:3] or ["imaps993", "smtps465"]
+# 1: Uptime runs on the same host network as this bot, so a single voter's "up" proves nothing (needs 2 voters)
+VERDICT_SAME_NETWORK = _env_flag("VERDICT_SAME_NETWORK", "0")
 
 DOMAIN_REGEX = re.compile(r'^[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)+$')
 

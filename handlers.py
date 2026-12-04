@@ -28,6 +28,7 @@ import mentions
 import moderation
 import relay_notes
 import state
+import verdict
 import web.routes
 
 
@@ -285,7 +286,11 @@ def handle_dc_info_message(bot, accid, event):
 def handle_all_messages(bot, accid, event):
     """Handle dynamic commands like /contact123"""
     msg = event.msg
-    
+
+    # ── Uptime source chat: the protocol messages, and whatever else an Uptime node says there, end here ──
+    # (an Uptime that does not know the protocol answers with its help text: no relay notes, mentions or away logic)
+    if verdict.on_message(bot, accid, msg):
+        return
 
     # ── Public Channel Post Ingestion ──
     try:

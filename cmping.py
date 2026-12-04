@@ -14,6 +14,8 @@ import config
 import database
 import dc_helpers
 import state
+import verdict
+
 
 def _format_duration(seconds: int | float) -> str:
     s = int(seconds)
@@ -203,12 +205,13 @@ def _cmping_monitor_cycle(bot, accid, cmping_path):
         if not state._cmping_server_status:
             for srv in all_servers:
                 state._set_cmping_server_status(srv, True)
+            unreachable = verdict.unreachable_hosts("cmping")  # failing here, but reachable elsewhere: not down
             for (src, dst), res in state._cmping_last_results.items():
                 if not res.get("success"):
                     err = res.get("error", "Check failed")
-                    if src in all_servers:
+                    if src in all_servers and src not in unreachable:
                         state._set_cmping_server_status(src, False, f"Outgoing to {dst} failed: {err}")
-                    if dst in all_servers:
+                    if dst in all_servers and dst not in unreachable:
                         state._set_cmping_server_status(dst, False, f"Incoming from {src} failed: {err}")
 
         # Pick source via round-robin
@@ -223,11 +226,12 @@ def _cmping_monitor_cycle(bot, accid, cmping_path):
 
     # Track results of this cycle for health computation
     cycle_results = {}  # (dst) -> (fwd_result, bwd_result)
+    client_path = {}  # dst -> the failure of the pair is of the client path (cmping's setup_error)
     any_source_success = False
 
     for dst in targets:
         # source -> dst and dst -> source in one cmping run (--both)
-        fwd_result, bwd_result = _run_monitor_pair(cmping_path, source, dst)
+        fwd_result, bwd_result, client_path[dst] = _run_monitor_pair(cmping_path, source, dst)
 
         fwd_success = fwd_result.get("success")
         bwd_success = bwd_result.get("success")
@@ -266,76 +270,158 @@ def _cmping_monitor_cycle(bot, accid, cmping_path):
                 )
 
     # Compute new health states and detect changes
-    def _is_system_thread_error(err_str):
-        if not err_str:
-            return False
-        err_lower = err_str.lower()
-        return (
-            "can't start new thread" in err_lower or
-            "cannot allocate memory" in err_lower or
-            "resource temporarily unavailable" in err_lower
-        )
-
     now = int(time.time())
 
     monitor = state._snapshot_cmping_state()
 
-    # Did source fail with ALL targets? (and we checked at least 2 targets)
-    if not any_source_success and len(targets) >= 2:
-        # The source itself is the failing node (e.g. host down, broken mail/dns, network partition)
-        old_source_healthy = monitor["status"].get(source, True)
-        sample_err = "All peer checks failed (node unreachable or broken mail delivery)"
-        state._set_cmping_server_status(source, False, sample_err)
-        if old_source_healthy:
-            database.record_cmping_server_down(source, now, sample_err)
-    else:
-        # Source has at least one working connection or there's only 1 target
-        old_source_healthy = monitor["status"].get(source, True)
-        source_healthy = True if (any_source_success or not targets) else False
-        if source_healthy:
-            state._set_cmping_server_status(source, True)
-            if not old_source_healthy:
-                database.record_cmping_server_up(source, now)
-                _clear_all_errors_for_server(source)
+    # Quorum verdicts (verdict.py): ask the paired Uptime node about the relays whose failure is of the
+    # client path. Their failure is deferred (not marked down yet) until the answer or the deadline. With
+    # the flag off, or no bound source, `ticket` stays None and nothing below differs from before.
+    ticket = None
+    deferred = {}  # relay -> failure text, filled where the relay would have been marked down
+    if config.VERDICT_ENABLED:
+        planned = plan_failures(source, targets, cycle_results, client_path, any_source_success)
+        ticket = verdict.submit(bot, accid, "cmping", {h: err for h, (err, cp) in planned.items() if cp},
+                                total=len(all_servers))
+        if ticket:
+            deferred = dict.fromkeys(ticket.hosts)
+    healthy_now = []  # relays that passed: their "unreachable" row is gone
 
-        # Evaluate each target dst with this working source
-        for dst in targets:
-            fwd_res, bwd_res = cycle_results[dst]
-            fwd_ok = fwd_res.get("success")
-            bwd_ok = bwd_res.get("success")
-
-            fwd_thread_err = not fwd_ok and _is_system_thread_error(fwd_res.get("error"))
-            bwd_thread_err = not bwd_ok and _is_system_thread_error(bwd_res.get("error"))
-            if fwd_thread_err or bwd_thread_err:
-                continue
-
-            old_dst_healthy = monitor["status"].get(dst, True)
-            dst_is_healthy = bool(fwd_ok and bwd_ok)
-
-            if dst_is_healthy:
-                state._set_cmping_server_status(dst, True)
-                if not old_dst_healthy:
-                    database.record_cmping_server_up(dst, now)
-                    _clear_all_errors_for_server(dst)
+    try:
+        # Did source fail with ALL targets? (and we checked at least 2 targets)
+        if not any_source_success and len(targets) >= 2:
+            # The source itself is the failing node (e.g. host down, broken mail/dns, network partition)
+            old_source_healthy = monitor["status"].get(source, True)
+            sample_err = "All peer checks failed (node unreachable or broken mail delivery)"
+            if source in deferred:
+                deferred[source] = sample_err
             else:
-                fwd_err = fwd_res.get("error", "Unknown error")
-                bwd_err = bwd_res.get("error", "Unknown error")
-                if not fwd_ok and not bwd_ok:
-                    if fwd_err == bwd_err:
-                        sample_err = f"both directions failed with {source}: {fwd_err}"
-                    else:
-                        sample_err = f"both directions failed with {source} (Incoming: {fwd_err}, Outgoing: {bwd_err})"
-                elif not fwd_ok:
-                    sample_err = f"incoming from {source} failed: {fwd_err}"
+                state._set_cmping_server_status(source, False, sample_err)
+                if old_source_healthy:
+                    database.record_cmping_server_down(source, now, sample_err)
+        else:
+            # Source has at least one working connection or there's only 1 target
+            old_source_healthy = monitor["status"].get(source, True)
+            source_healthy = True if (any_source_success or not targets) else False
+            if source_healthy:
+                state._set_cmping_server_status(source, True)
+                healthy_now.append(source)
+                if not old_source_healthy:
+                    database.record_cmping_server_up(source, now)
+                    _clear_all_errors_for_server(source)
+
+            # Evaluate each target dst with this working source
+            for dst in targets:
+                fwd_res, bwd_res = cycle_results[dst]
+                fwd_ok = fwd_res.get("success")
+                bwd_ok = bwd_res.get("success")
+
+                fwd_thread_err = not fwd_ok and _is_system_thread_error(fwd_res.get("error"))
+                bwd_thread_err = not bwd_ok and _is_system_thread_error(bwd_res.get("error"))
+                if fwd_thread_err or bwd_thread_err:
+                    continue
+
+                old_dst_healthy = monitor["status"].get(dst, True)
+                dst_is_healthy = bool(fwd_ok and bwd_ok)
+
+                if dst_is_healthy:
+                    state._set_cmping_server_status(dst, True)
+                    healthy_now.append(dst)
+                    if not old_dst_healthy:
+                        database.record_cmping_server_up(dst, now)
+                        _clear_all_errors_for_server(dst)
                 else:
-                    sample_err = f"outgoing to {source} failed: {bwd_err}"
+                    sample_err = _pair_failure_text(source, fwd_res, bwd_res)
+                    if dst in deferred:
+                        deferred[dst] = sample_err
+                        continue
+                    state._set_cmping_server_status(dst, False, sample_err)
+                    if old_dst_healthy:
+                        database.record_cmping_server_down(dst, now, sample_err)
 
-                state._set_cmping_server_status(dst, False, sample_err)
-                if old_dst_healthy:
-                    database.record_cmping_server_down(dst, now, sample_err)
+        if healthy_now:
+            verdict.note_healthy("cmping", healthy_now)
 
-    # Sync incidents across subscribed report chats
-    _sync_cmping_incident_alerts(bot, accid, all_servers)
+        # Sync incidents across subscribed report chats
+        _sync_cmping_incident_alerts(bot, accid, all_servers)
+    finally:
+        if ticket:
+            verdict.arm(ticket, CmpingBackend(bot, accid, all_servers), deferred)
+
+
+def _pair_failure_text(source, fwd_res, bwd_res) -> str:
+    """The failure text of a target whose pair with `source` failed in one direction or both."""
+    fwd_ok = fwd_res.get("success")
+    fwd_err = fwd_res.get("error", "Unknown error")
+    bwd_err = bwd_res.get("error", "Unknown error")
+    if not fwd_ok and not bwd_res.get("success"):
+        if fwd_err == bwd_err:
+            return f"both directions failed with {source}: {fwd_err}"
+        return f"both directions failed with {source} (Incoming: {fwd_err}, Outgoing: {bwd_err})"
+    if not fwd_ok:
+        return f"incoming from {source} failed: {fwd_err}"
+    return f"outgoing to {source} failed: {bwd_err}"
+
+
+def plan_failures(source, targets, cycle_results, client_path, any_source_success) -> dict:
+    """{relay: (failure text, client path)} for the relays this cycle would mark down: the same decision as the
+    evaluation in _cmping_monitor_cycle (a test keeps the two in step). A failure is of the client path when
+    cmping stopped before pinging (setup_error); the source is a suspect only when every pair failed that way."""
+    planned = {}
+    if not any_source_success and len(targets) >= 2:
+        everywhere = all(client_path.get(dst) for dst in targets)
+        planned[source] = ("All peer checks failed (node unreachable or broken mail delivery)", everywhere)
+        return planned
+    for dst in targets:
+        fwd_res, bwd_res = cycle_results[dst]
+        if fwd_res.get("success") and bwd_res.get("success"):
+            continue
+        if any(not r.get("success") and _is_system_thread_error(r.get("error")) for r in (fwd_res, bwd_res)):
+            continue
+        planned[dst] = (_pair_failure_text(source, fwd_res, bwd_res), bool(client_path.get(dst)))
+    return planned
+
+
+def _is_system_thread_error(err_str):
+    if not err_str:
+        return False
+    err_lower = err_str.lower()
+    return (
+        "can't start new thread" in err_lower or
+        "cannot allocate memory" in err_lower or
+        "resource temporarily unavailable" in err_lower
+    )
+
+
+class CmpingBackend:
+    """What verdict.resolve() does to the cmping state (all in memory, one incident sync at the end)."""
+
+    def __init__(self, bot, accid, all_servers):
+        self.bot, self.accid, self.all_servers = bot, accid, all_servers
+        self._status = {}
+
+    def prepare(self, hosts):
+        self._status = state.cmping_status_of(hosts)  # one lock, no per-relay call
+
+    def is_down(self, host) -> bool:
+        return self._status.get(host, True) is False
+
+    def mark_down(self, host, error, now):
+        """Today's path for a relay whose failure was deferred."""
+        old_healthy = self._status.get(host, True)
+        state._set_cmping_server_status(host, False, error)
+        self._status[host] = False
+        if old_healthy:
+            database.record_cmping_server_down(host, int(now), error)
+
+    def mark_restored(self, host, now):
+        """Down, but reachable from elsewhere twice in a row: the incident ends, the row stays 'unreachable'."""
+        state._set_cmping_server_status(host, True)
+        self._status[host] = True
+        database.record_cmping_server_up(host, int(now))
+
+    def finish(self):
+        _sync_cmping_incident_alerts(self.bot, self.accid, self.all_servers)
 
 
 def _run_monitor_pair(cmping_path, src, dst):
@@ -343,21 +429,22 @@ def _run_monitor_pair(cmping_path, src, dst):
 
     One run sets the profiles up once for both directions; two runs per pair did that
     twice. Uses the global lock to avoid conflicts with user /cmping commands.
-    Returns (fwd, bwd) dicts with 'success', 'avg' (if success), 'error' (if failed),
-    'checked_at'."""
+    Returns (fwd, bwd, client_path): dicts with 'success', 'avg' (if success), 'error' (if failed),
+    'checked_at', and whether the failure is of the client path (cmping's setup_error: the profiles could
+    not be set up or did not come online; of the run whose results are used)."""
 
     def do_check(count, timeout):
         try:
             state._cmping_global_lock.acquire()
             try:
-                results, _setup_error = run_cmping(cmping_path, src, dst, count, timeout, both=True)
+                results, setup_error = run_cmping(cmping_path, src, dst, count, timeout, both=True)
             finally:
                 state._cmping_global_lock.release()
-            return results
+            return results, bool(setup_error)
         except Exception as e:
-            return [{"success": False, "error": str(e)}] * 2
+            return [{"success": False, "error": str(e)}] * 2, False
 
-    results = do_check(count=1, timeout=90)
+    results, client_path = do_check(count=1, timeout=90)
 
     # If a direction failed, retry once with 5 pings after 10 seconds to filter transient
     # issues; only failed directions take the retry's result, a passed one keeps its own
@@ -367,11 +454,11 @@ def _run_monitor_pair(cmping_path, src, dst):
         details = "; ".join(f"{names[i]}: {results[i].get('error')}" for i in failed)
         config.logger.info(f"CMPing monitor: {details} failed, retrying with -c 5 in 10s...")
         time.sleep(10)
-        retry = do_check(count=5, timeout=120)
+        retry, client_path = do_check(count=5, timeout=120)
         results = [retry[i] if i in failed else r for i, r in enumerate(results)]
 
     now = time.time()
-    return tuple(dict(r, checked_at=now) for r in results)
+    return (*(dict(r, checked_at=now) for r in results), client_path)
 
 
 def _clear_all_errors_for_server(server: str):
@@ -561,6 +648,9 @@ def _sync_cmping_incident_alerts(bot, accid, all_servers, force_update: bool = F
             affected_srvs = database.get_cmping_incident_affected_servers(inc_id, fallback_started_at=inc["started_at"])
             if affected_srvs:
                 summary = f"Recovered: {', '.join(affected_srvs)}"
+                elsewhere = [srv for srv in affected_srvs if srv in verdict.unreachable_hosts("cmping")]
+                if elsewhere:
+                    summary += f" (now reachable from other regions, still unreachable from this node: {', '.join(elsewhere)})"
             else:
                 summary = f"All {len(all_servers)} servers operational"
             database.resolve_cmping_incident(inc_id, now, summary)
