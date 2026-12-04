@@ -28,6 +28,7 @@ sleeps on an Event and never polls.
 """
 import concurrent.futures
 import json
+import logging
 import re
 import secrets
 import socket
@@ -259,15 +260,89 @@ def validate_response(obj, hosts: list[str]):
 
 
 # --------------------------------------------------------------------------
+# one log line per answer (no relay names, addresses or fingerprints: hosts are indexes)
+# --------------------------------------------------------------------------
+
+LOG_MAX_HOSTS = 50
+LOG_LINE_CAP = 600
+_TOKEN_RE = re.compile(r"[^a-z0-9_-]")
+
+
+def _tok(value, default="-") -> str:
+    return _TOKEN_RE.sub("", str(value or "").lower())[:12] or default
+
+
+def _source_label(req) -> str:
+    return re.sub(r"[^\w .-]", "", req.source_name or req.node_name or "")[:30].strip() or "?"
+
+
+def _why_not(res, same_network) -> str:
+    v = res.get("verdict")
+    if v == "down":
+        return "down"
+    if v in ("unknown", "refused"):
+        return v
+    if v in ("up", "degraded"):
+        if res.get("voters", 0) == 1 and same_network:
+            return "one-voter-same-network"
+        return "other"
+    return "other"
+
+
+def _join_tokens(tokens: list) -> str:
+    """At most LOG_MAX_HOSTS tokens and about LOG_LINE_CAP characters; the rest is counted as `+N more`."""
+    out, size = [], 0
+    for tok in tokens[:LOG_MAX_HOSTS]:
+        if size + len(tok) + 1 > LOG_LINE_CAP:
+            break
+        out.append(tok)
+        size += len(tok) + 1
+    more = len(tokens) - len(out)
+    return " ".join(out) + (f" +{more} more" if more else "")
+
+
+def _host_tokens(results, same_network, accepted_word="accepted") -> str:
+    """`<index>:<verdict>/<voters>/<basis>/<accepted|why-not>` per host."""
+    toks = []
+    for i, res in enumerate(results):
+        ok = decide_host([res], same_network) is not None
+        toks.append(f"{i}:{res.get('verdict', 'unknown')}/{res.get('voters', 0)}/{_tok(res.get('basis'))}/"
+                    f"{accepted_word if ok else _why_not(res, same_network)}")
+    return _join_tokens(toks)
+
+
+def _log_answer(ticket, req, status, results, late=False, now=None):
+    """ONE INFO line for a response that matched a request. No database, no RPC, nothing when INFO is off."""
+    if not config.logger.isEnabledFor(logging.INFO):
+        return
+    try:
+        secs = max(0.0, (now if now is not None else time.time()) - req.sent_at)
+        if results is None and status == "mismatched response":
+            toks = _join_tokens([f"{i}:-/0/-/mismatch" for i in range(len(ticket.hosts))])
+        elif results is None:
+            toks = ""
+        else:
+            # a late answer never opens or closes an incident by itself: what would be accepted is "stale"
+            toks = _host_tokens(results, config.VERDICT_SAME_NETWORK, "stale" if late else "accepted")
+        status = re.sub(r"[^\w:.-]", "", status.replace("error: ", "error:").replace(" ", "-"))[:40]
+        config.logger.info("Verdict answer%s (%s): hosts=%d source=%s status=%s in=%.1fs%s", " LATE" if late else "",
+                           ticket.kind, len(ticket.hosts), _source_label(req), status, secs,
+                           (" [" + toks + "]") if toks else "")
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------
 # tickets
 # --------------------------------------------------------------------------
 
 
 class Req:
-    __slots__ = ("req_id", "source_fp", "chat_id", "status", "error", "node_name", "sent_at")
+    __slots__ = ("req_id", "source_fp", "chat_id", "status", "error", "node_name", "sent_at", "source_name")
 
-    def __init__(self, req_id, source_fp, chat_id, sent_at):
+    def __init__(self, req_id, source_fp, chat_id, sent_at, source_name=""):
         self.req_id, self.source_fp, self.chat_id, self.sent_at = req_id, source_fp, chat_id, sent_at
+        self.source_name = source_name   # the name given when pairing, from the rows already read
         self.status = "pending"   # pending / answered / failed / timeout / dropped
         self.error = None
         self.node_name = ""
@@ -433,7 +508,7 @@ def submit(bot, accid, kind: str, suspects: dict, total: int, now=None, sources=
         sends = []
         for src in eligible:
             req_id, payload = build_request(kind, hosts, local, caps_of(src), now, deadline)
-            req = Req(req_id, src["fingerprint"], src["chat_id"], now)
+            req = Req(req_id, src["fingerprint"], src["chat_id"], now, src.get("name") or "")
             ticket.reqs.append(req)
             _pending[req_id] = (ticket, req)
             _last_sent[(src["fingerprint"], kind)] = now
@@ -558,11 +633,16 @@ def resolve(ticket, now=None):
 
 def _resolve(ticket, now):
     with _lock:
+        n_timeout = 0
         for req in ticket.reqs:
             if req.status == "pending":
                 req.status, req.error = "timeout", "no answer"
+                n_timeout += 1
             _pending.pop(req.req_id, None)
             _recent[req.req_id] = (ticket, req, now + LATE_MEMORY)
+    if n_timeout:
+        config.logger.info("Verdict (%s): no answer by the deadline from %d of %d source(s), hosts=%d", ticket.kind,
+                           n_timeout, len(ticket.reqs), len(ticket.hosts))
     backend = ticket.backend
     kind = ticket.kind
     if backend is None:
@@ -835,6 +915,7 @@ def _on_response(fp, obj, chat_id):
             config.logger.debug("Verdict: response from the wrong source or chat dropped")
             return
         if req.status == "answered":
+            config.logger.info("Verdict answer (%s): duplicate from source %s ignored", ticket.kind, _source_label(req))
             return  # duplicate
         if late and req.status not in ("timeout", "failed"):
             return
@@ -849,10 +930,12 @@ def _on_response(fp, obj, chat_id):
                 req.status, req.error = "failed", reason
             ticket._check_done()
             config.logger.info(f"Verdict: response from ...{fp[-8:]} not used ({reason})")
+            _log_answer(ticket, req, reason, None, late, now)
             return
         req.node_name = node
         req.status = "answered"
         req.error = None
+        _log_answer(ticket, req, "ok", results, late, now)
         if not late:
             for host, res in zip(ticket.hosts, results):
                 ticket.answers[host].append((fp, res))
