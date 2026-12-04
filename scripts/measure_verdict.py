@@ -67,7 +67,7 @@ def pair(ok, client=False):
     now = time.time()
     r = {"success": True, "avg": 900.0, "checked_at": now} if ok else \
         {"success": False, "error": "x.example.org not online after 45s", "checked_at": now}
-    return (dict(r), dict(r), client) if verdict else (dict(r), dict(r))
+    return (dict(r), dict(r), "dst" if client else None) if verdict else (dict(r), dict(r))
 
 
 def setup(verdict_on):
@@ -104,7 +104,7 @@ def digest():
     return f"healthy={sum(1 for v in status.values() if v)} down_events={len(downs)}"
 
 
-def failing_cycle(label, verdict_on):
+def failing_cycle(label, verdict_on, answer="up"):
     sent, patches = setup(verdict_on)
     bot = MagicMock()
     pair_fn = lambda path, src, dst: pair(dst not in FAILING, client=dst in FAILING)  # noqa: E731
@@ -121,8 +121,10 @@ def failing_cycle(label, verdict_on):
     if tickets:
         t = tickets[0]
         req = json.loads(verdict.extract_frame(sent[0][1], 10 ** 6)[1])
-        results = [{"host": h, "verdict": "up", "basis": "monitor", "voters": 5, "age": 40, "checks": [],
-                    "regions": [["Node-DE", "down", None, "Timeout"], ["Node-RU", "up", 41, None]]} for h in req["hosts"]]
+        results = [{"host": h, "verdict": answer, "basis": "monitor", "voters": 5, "age": 40,
+                    "checks": [{"id": "imaps993", "verdict": answer,
+                                "regions": [["Node-DE", "down", None, "Timeout"], ["Node-RU", "up", 41, None]]}]}
+                   for h in req["hosts"]]
         text = verdict.frame("VERDICT_RESP", {"v": 1, "req_id": req["req_id"], "ts": int(time.time()), "status": "ok",
                                               "node_name": "Node-DE", "version": "3.3.0", "caps": ["verdict1"], "results": results})
         msg = SimpleNamespace(id=1, chat_id=SRC_CHAT, from_id=9, text=text, show_padlock=True, is_info=False)
@@ -145,7 +147,7 @@ def cmpinglist(label, with_rows):
         now = int(time.time())
         database.set_cmping_verdicts_many([
             {"host": h, "kind": "cmping", "state": "unreachable", "since": now - 3600, "checked_at": now - 60,
-             "source": "Node-DE", "detail": json.dumps({"verdict": "up", "voters": 5, "node": "Node-DE",
+             "source": "Node-DE", "detail": json.dumps({"verdict": "up", "voters": 5, "node": "Node-DE", "checks": ["imaps993"],
                                                        "regions": [["Node-DE", "down", None, "Timeout"], ["Node-RU", "up", 41, None]]})}
             for h in FAILING])
     event = SimpleNamespace(msg=SimpleNamespace(id=1, chat_id=5, from_id=2, text="/cmpinglist"), payload="")
@@ -162,7 +164,8 @@ if __name__ == "__main__":
     print(f"version {config.VERSION}, {N} relays, {FAIL} failing in the client path")
     failing_cycle("failing cycle, verdicts off", False)
     if verdict:
-        failing_cycle("failing cycle, verdicts on ", True)
+        failing_cycle("failing cycle, on, answer up   ", True, "up")
+        failing_cycle("failing cycle, on, answer down ", True, "down")
     cmpinglist("/cmpinglist, no unreachable relays", False)
     if verdict:
         cmpinglist("/cmpinglist, 30 unreachable      ", True)

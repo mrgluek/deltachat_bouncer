@@ -84,9 +84,9 @@ def result(host, verdict_="up", voters=5, regions=None):
     regions = regions if regions is not None else [["Node-DE", "down", None, "Timeout"], ["Node-RU", "up", 41, None],
                                                    ["Node-US", "up", 90, None], ["Node-NL", "up", 35, None],
                                                    ["Node-SG", "up", 120, None]]
+    # regions live inside each check only (the design's example); never at host level
     return {"host": host, "verdict": verdict_, "basis": "monitor", "voters": voters, "age": 41,
-            "checks": [{"id": "imaps993", "verdict": verdict_, "basis": "monitor", "age": 41, "regions": regions}],
-            "regions": regions}
+            "checks": [{"id": "imaps993", "verdict": verdict_, "basis": "monitor", "age": 41, "regions": regions}]}
 
 
 class World:
@@ -225,9 +225,10 @@ def pair(kind: str):
     if kind == "ok":
         r = {"success": True, "avg": 900.0, "checked_at": now}
         return dict(r), dict(r), False
-    if kind == "client":
+    if kind in ("client", "client_src"):
+        # where the failure points, as _run_monitor_pair decides it: "dst" (the target cannot connect) or "src"
         r = {"success": False, "error": "x.example.org not online after 45s", "checked_at": now}
-        return dict(r), dict(r), True
+        return dict(r), dict(r), "dst" if kind == "client" else "src"
     if kind == "loss":
         r = {"success": False, "error": "1 of 1 pings lost", "checked_at": now}
         return dict(r), dict(r), False

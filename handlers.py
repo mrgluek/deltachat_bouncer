@@ -282,14 +282,23 @@ def handle_dc_info_message(bot, accid, event):
                 config.logger.error(f"Failed to update catalog chat member count: {e}")
 
 
+@config.dc_cli.on(events.NewMessage(is_bot=None))
+def handle_source_message(bot, accid, event):
+    """HELLO_ACK and VERDICT_RESP of a paired Uptime node. Uptime is a bot, and the default NewMessage filter
+    (is_bot=False) never matches a bot's message, so this hook takes messages from bots and users. It only
+    answers for source chats (a dict lookup); everything else is left to handle_all_messages."""
+    verdict.on_message(bot, accid, event.msg)
+
+
 @config.dc_cli.on(events.NewMessage)
 def handle_all_messages(bot, accid, event):
     """Handle dynamic commands like /contact123"""
     msg = event.msg
 
-    # ── Uptime source chat: the protocol messages, and whatever else an Uptime node says there, end here ──
-    # (an Uptime that does not know the protocol answers with its help text: no relay notes, mentions or away logic)
-    if verdict.on_message(bot, accid, msg):
+    # ── Uptime source chat: whatever an Uptime node says there ends here (an Uptime that does not know the
+    # protocol answers with its help text: no relay notes, mentions or away logic). The protocol messages themselves
+    # are handled by handle_source_message below. A dict lookup, no query.
+    if verdict.is_source_chat(msg.chat_id):
         return
 
     # ── Public Channel Post Ingestion ──

@@ -126,7 +126,7 @@ class TestEnterUnreachable(StateBase):
         self.assertTrue(self.w.status(A))
 
     def test_source_failing_everywhere_is_a_suspect_when_all_client_path(self):
-        everything = {relay(i): "client" for i in range(1, 5)}
+        everything = {relay(i): "client_src" for i in range(1, 5)}
         self.w.cycle(everything)
         # source relay000 failed all 4 targets in the client path: one suspect, the source
         self.assertEqual(self.w.requests()[0]["hosts"], [relay(0)])
@@ -178,8 +178,8 @@ class TestStayAndLeave(StateBase):
     def test_unreachable_to_down_when_the_failure_is_delivery_loss(self):
         self.w.cycle({A: "loss"})
         self.assertFalse(self.w.status(A))
-        # the row stays until the next resolution or expiry, but it does not keep the relay out of the incident
         self.assertTrue(self.w.open_downs()[A])
+        self.assertIsNone(self.row())  # a relay marked down on today's path keeps no verdict row
 
 
 class TestClosingAnIncident(StateBase):

@@ -700,6 +700,8 @@ def _cmpingfail_impl(bot, accid, event, cmd_name="/cmpingfail"):
             for srv in all_servers:
                 state._set_cmping_server_status(srv, True)
             unreachable = verdict.unreachable_hosts("cmping")
+            if unreachable:
+                unreachable = unreachable - set(database.get_open_cmping_downtimes(sorted(unreachable)))
             for (src, dst), res in state._cmping_last_results.items():
                 if not res.get("success"):
                     if src in all_servers and src not in unreachable:

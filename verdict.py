@@ -67,7 +67,7 @@ _lock = threading.RLock()
 _chats: dict[int, str] = {}                 # chat id -> fingerprint of the source that owns it
 _pending: dict[str, tuple] = {}             # req_id -> (Ticket, Req)
 _recent: dict[str, tuple] = {}              # req_id -> (Ticket, Req, until): late answers
-_last_sent: dict[str, float] = {}           # fingerprint -> time of the last request
+_last_sent: dict[tuple, float] = {}         # (fingerprint, kind) -> time of the last request
 _rows: dict[tuple, dict] = {}               # (kind, host) -> verdict row, mirror of cmping_verdicts
 _pairing: dict[str, tuple] = {}             # fingerprint -> (Event, reply chat id)
 _key_warned: dict[str, float] = {}
@@ -172,23 +172,59 @@ def _str(value, limit) -> str:
     return value[:limit] if isinstance(value, str) else ""
 
 
+_TEXT_KEEP = re.compile(r"[^A-Za-z0-9 ._:()-]")
+
+
+def clean_text(value, limit) -> str:
+    """Text that came from a source, made safe to store and to show in a public command: only letters, digits,
+    space and ._:()- stay (no newline, no Markdown, no /command, no link), at most `limit` characters."""
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r" {2,}", " ", _TEXT_KEEP.sub("", value[:limit * 4])).strip()[:limit]
+
+
+# worst status first when the regions of several checks are merged by node
+_REGION_RANK = {"down": 3, "degraded": 2, "up": 1, "unknown": 0}
+
+
+def _clean_regions(raw) -> list:
+    regions = []
+    for reg in (raw if isinstance(raw, list) else [])[:MAX_REGIONS]:
+        if isinstance(reg, (list, tuple)) and len(reg) >= 2 and isinstance(reg[0], str):
+            name = clean_text(reg[0], 40)
+            if not name:
+                continue
+            latency = reg[2] if len(reg) > 2 and isinstance(reg[2], (int, float)) and not isinstance(reg[2], bool) else None
+            err = clean_text(reg[3], 60) if len(reg) > 3 else ""
+            regions.append([name, reg[1] if reg[1] in REGION_STATES else "unknown",
+                            int(latency) if latency is not None else None, err or None])
+    return regions
+
+
+def merge_regions(check_regions: list[list]) -> list:
+    """One list of regions out of those of every check, by node name: the worst status of a node wins (a node
+    that is down for one check is shown down), first-seen order, at most MAX_REGIONS."""
+    merged: dict[str, list] = {}
+    for regions in check_regions:
+        for reg in regions:
+            cur = merged.get(reg[0])
+            if cur is None or _REGION_RANK.get(reg[1], 0) > _REGION_RANK.get(cur[1], 0):
+                merged[reg[0]] = reg
+    return list(merged.values())[:MAX_REGIONS]
+
+
 def clean_result(raw) -> dict:
-    """One result of a response, cut down to what is shown and stored."""
+    """One result of a response, cut down to what is shown and stored. The regions are read from the
+    ``checks`` only (``results[i].checks[j].regions``), never from the host level, and merged by node."""
     raw = raw if isinstance(raw, dict) else {}
     verdict = raw.get("verdict") if raw.get("verdict") in VERDICTS else "unknown"
-    regions = []
-    for reg in (raw.get("regions") if isinstance(raw.get("regions"), list) else [])[:MAX_REGIONS]:
-        if isinstance(reg, (list, tuple)) and len(reg) >= 2 and isinstance(reg[0], str):
-            latency = reg[2] if len(reg) > 2 and isinstance(reg[2], (int, float)) and not isinstance(reg[2], bool) else None
-            err = reg[3] if len(reg) > 3 and isinstance(reg[3], str) else None
-            regions.append([reg[0][:40], reg[1] if reg[1] in REGION_STATES else "unknown",
-                            int(latency) if latency is not None else None, err[:60] if err else None])
-    ids = []
+    ids, per_check = [], []
     for chk in (raw.get("checks") if isinstance(raw.get("checks"), list) else [])[:3]:
         if isinstance(chk, dict) and isinstance(chk.get("id"), str):
-            ids.append(chk["id"][:16])
-    return {"verdict": verdict, "basis": _str(raw.get("basis"), 12), "voters": _int(raw.get("voters"), 0, 999),
-            "age": _int(raw.get("age"), 0, 10 ** 9), "regions": regions, "checks": ids}
+            ids.append(clean_text(chk["id"], 16))
+            per_check.append(_clean_regions(chk.get("regions")))
+    return {"verdict": verdict, "basis": clean_text(raw.get("basis"), 12), "voters": _int(raw.get("voters"), 0, 999),
+            "age": _int(raw.get("age"), 0, 10 ** 9), "regions": merge_regions(per_check), "checks": ids}
 
 
 def validate_response(obj, hosts: list[str]):
@@ -199,7 +235,7 @@ def validate_response(obj, hosts: list[str]):
     if not isinstance(obj, dict) or obj.get("v") != PROTO_VERSION:
         return None, "bad version"
     if obj.get("status") == "error":
-        return None, "error: " + _str(obj.get("error"), 40)
+        return None, "error: " + clean_text(obj.get("error"), 40)
     if obj.get("status") != "ok":
         return None, "bad status"
     results = obj.get("results")
@@ -250,16 +286,34 @@ def enabled() -> bool:
     return bool(config.VERDICT_ENABLED)
 
 
+def _request_payload(kind, hosts, caps, now, deadline, req_id=None) -> tuple[str, dict]:
+    req_id = req_id or secrets.token_hex(12)
+    return req_id, {"v": PROTO_VERSION, "req_id": req_id, "ts": int(now), "answer_by": int(now + deadline),
+                    "kind": kind, "hosts": list(hosts), "checks": list(config.VERDICT_CHECKS),
+                    "crosscheck": CAP_CROSSCHECK in caps}
+
+
+def _fits(payload) -> bool:
+    return len(frame("VERDICT_REQ", payload).encode("utf-8")) <= MAX_REQ_BYTES
+
+
+def fit_hosts(kind, hosts, now, deadline) -> list:
+    """The longest prefix of `hosts` whose request fits 8 KB (the longest request: crosscheck on, no local map).
+    The hosts left out take today's path."""
+    hosts = list(hosts)
+    while hosts and not _fits(_request_payload(kind, hosts, [CAP_CROSSCHECK], now, deadline)[1]):
+        hosts.pop()
+    return hosts
+
+
 def build_request(kind, hosts, local, caps, now, deadline) -> tuple[str, dict]:
-    """(req_id, VERDICT_REQ payload); `local` is dropped when the whole request would pass 8 KB."""
-    req_id = secrets.token_hex(12)
-    payload = {"v": PROTO_VERSION, "req_id": req_id, "ts": int(now), "answer_by": int(now + deadline),
-               "kind": kind, "hosts": list(hosts), "checks": list(config.VERDICT_CHECKS),
-               "crosscheck": CAP_CROSSCHECK in caps}
+    """(req_id, VERDICT_REQ payload); `local` is dropped when the whole request would pass 8 KB (hosts are
+    trimmed beforehand, see fit_hosts)."""
+    req_id, payload = _request_payload(kind, hosts, caps, now, deadline)
     loc = {h: _str(local.get(h), 80) for h in hosts if local.get(h)}
     if loc:
         payload["local"] = loc
-        if len(frame("VERDICT_REQ", payload).encode("utf-8")) > MAX_REQ_BYTES:
+        if not _fits(payload):
             del payload["local"]
     return req_id, payload
 
@@ -276,14 +330,14 @@ def submit(bot, accid, kind: str, suspects: dict, total: int, now=None, sources=
     if len(suspects) >= SUSPECT_SHARE * max(total, 1):
         config.logger.info(f"Verdict: {len(suspects)} of {total} relays fail, asking nothing (own network?)")
         return None
-    hosts = [h for h in suspects if valid_host(h)][:MAX_HOSTS]
+    now = time.time() if now is None else now
+    hosts = fit_hosts(kind, [h for h in suspects if valid_host(h)][:MAX_HOSTS], now, config.VERDICT_DEADLINE)
     if not hosts:
         return None
-    now = time.time() if now is None else now
     rows = database.get_uptime_sources() if sources is None else sources
     with _lock:
         eligible = [s for s in rows if source_usable(s)][:MAX_SOURCES]
-        eligible = [s for s in eligible if now - _last_sent.get(s["fingerprint"], float("-inf")) >= MIN_REQUEST_GAP]
+        eligible = [s for s in eligible if now - _last_sent.get((s["fingerprint"], kind), float("-inf")) >= MIN_REQUEST_GAP]
         if not eligible:
             return None
         deadline = config.VERDICT_DEADLINE
@@ -295,7 +349,7 @@ def submit(bot, accid, kind: str, suspects: dict, total: int, now=None, sources=
             req = Req(req_id, src["fingerprint"], src["chat_id"], now)
             ticket.reqs.append(req)
             _pending[req_id] = (ticket, req)
-            _last_sent[src["fingerprint"]] = now
+            _last_sent[(src["fingerprint"], kind)] = now
             sends.append((req, frame("VERDICT_REQ", payload)))
         _prune(now)
     for req, text in sends:
@@ -334,7 +388,7 @@ def _prune(now):
     """Forget late-answer entries past their time. Call with the lock held."""
     for rid in [r for r, (_t, _q, until) in _recent.items() if until < now]:
         del _recent[rid]
-    for fp in [f for f, t in _last_sent.items() if now - t > 24 * 3600]:
+    for fp in [f for f, t in _last_sent.items() if now - t > 24 * 3600]:  # keys are (fingerprint, kind)
         del _last_sent[fp]
 
 
@@ -462,12 +516,12 @@ def _resolve_host(ticket, backend, host, node_of, writes, deletes, now):
     node = next((node_of[fp] for fp, a in ticket.answers[host] if a is accepted), "")
     detail = _row_detail(accepted, ticket, host, node)
     if backend.is_down(host):
-        streak = (cur["streak"] if cur and cur["state"] == "confirming" else 0) + 1
+        streak = (cur["streak"] if _confirming(cur, kind, now) else 0) + 1
         if streak >= CONFIRMATIONS:
             backend.mark_restored(host, now)
             writes.append(_new_row(kind, host, "unreachable", int(now), now, node, detail))
         else:
-            since = cur["since"] if cur and cur["state"] == "confirming" else int(now)
+            since = cur["since"] if _confirming(cur, kind, now) else int(now)
             writes.append(_new_row(kind, host, "confirming", since, now, node, detail, streak))
     else:
         since = cur["since"] if cur and cur["state"] == "unreachable" else int(now)
@@ -520,7 +574,7 @@ def apply_late(ticket, req, results, now=None):
         detail = _row_detail(accepted, ticket, host, req.node_name)
         if cur and cur["state"] == "unreachable":
             writes.append(_new_row(kind, host, "unreachable", cur["since"], now, req.node_name, detail))
-        elif backend.is_down(host) and not (cur and cur["streak"] >= 1):
+        elif backend.is_down(host) and not (_confirming(cur, kind, now) and cur["streak"] >= 1):
             writes.append(_new_row(kind, host, "confirming", cur["since"] if cur else int(now), now,
                                    req.node_name, detail, 1))
     _commit(writes, [])
@@ -534,6 +588,32 @@ def note_healthy(kind: str, hosts):
     with _lock:
         gone = [(h, kind) for h in hosts if (kind, h) in _rows]
     _commit([], gone)
+
+
+def note_down(kind: str, hosts):
+    """Relays marked down on today's path (no verdict ticket for them): a verdict row of theirs is stale and
+    goes, so no list shows a down relay as "unreachable" and a "confirming" streak cannot span cycles that
+    failed in other ways. A memory check; one write only when a row exists."""
+    if not enabled() or not _rows:
+        return
+    with _lock:
+        gone = [(h, kind) for h in hosts if (kind, h) in _rows]
+    _commit([], gone)
+
+
+def _confirm_window(kind: str) -> float:
+    """How old a 'confirming' row may be and still count: 1.5 cycle intervals, so the confirmations are consecutive."""
+    interval = config.CMPING_MONITOR_INTERVAL if kind == "cmping" else config.CMCALL_MONITOR_INTERVAL
+    return 1.5 * (interval if interval > 0 else 3600)
+
+
+def _confirming(cur, kind, now) -> bool:
+    return bool(cur) and cur["state"] == "confirming" and now - (cur["checked_at"] or 0) <= _confirm_window(kind)
+
+
+def is_source_chat(chat_id) -> bool:
+    """A dict lookup, no lock, no query: for every incoming message."""
+    return chat_id in _chats
 
 
 def unreachable_hosts(kind: str = "cmping") -> frozenset:
@@ -552,19 +632,25 @@ def unreachable_hosts(kind: str = "cmping") -> frozenset:
 
 
 def startup():
-    """Remember the chats of the bound sources and the verdict rows. With the flag off the rows are cleared."""
+    """Remember the chats of the bound sources and the verdict rows. A 'pending' source left by a restart during
+    pairing is removed (its 150 s window is gone). With the flag off the rows are cleared, but only when there are
+    any: no write on every start."""
     sources = database.get_uptime_sources()
+    for s_ in [r for r in sources if r.get("state") == "pending"]:
+        database.remove_uptime_source(s_["fingerprint"])
+    sources = [r for r in sources if r.get("state") != "pending"]
     with _lock:
         _chats.clear()
-        for s in sources:
-            if s.get("chat_id"):
-                _chats[s["chat_id"]] = s["fingerprint"]
+        for s_ in sources:
+            if s_.get("chat_id"):
+                _chats[s_["chat_id"]] = s_["fingerprint"]
         _rows.clear()
+    rows = database.get_cmping_verdicts()
     if not enabled():
-        database.clear_cmping_verdicts()
+        if rows:
+            database.clear_cmping_verdicts()
         return
     now = time.time()
-    rows = database.get_cmping_verdicts()
     with _lock:
         for r in rows:
             if now - (r["checked_at"] or 0) < UNREACHABLE_TTL:
@@ -600,8 +686,11 @@ def _handle_source_message(bot, accid, msg, fp):
     if not getattr(msg, "show_padlock", False):
         config.logger.debug(f"Verdict: unencrypted {kind} from source chat dropped")
         return
-    sender_fp = dc_helpers._get_contact_fingerprint(bot, accid, msg.from_id)
-    if norm_fp(sender_fp) != fp:
+    sender_fp = norm_fp(dc_helpers._get_contact_fingerprint(bot, accid, msg.from_id))
+    if not sender_fp:
+        config.logger.debug("Verdict: sender key not readable, message from the source chat dropped")
+        return  # a failed lookup is not a key change
+    if sender_fp != fp:
         _key_changed(bot, accid, fp)
         return
     try:
@@ -658,7 +747,7 @@ def _on_response(fp, obj, chat_id):
     if isinstance(skew, (int, float)) and abs(skew - now) > 120:
         config.logger.info(f"Verdict: clock of source ...{fp[-8:]} differs by {int(skew - now)} s")
     with _lock:
-        node = _str(obj.get("node_name"), 40)
+        node = clean_text(obj.get("node_name"), 40)
         if results is None:
             if req.status == "pending":
                 req.status, req.error = "failed", reason
@@ -681,9 +770,9 @@ def _on_response(fp, obj, chat_id):
 
 
 def _on_ack(bot, accid, fp, obj):
-    node = _str(obj.get("node_name"), 40) or "Uptime"
-    version = _str(obj.get("version"), 32)
-    caps = [c[:32] for c in (obj.get("caps") if isinstance(obj.get("caps"), list) else [])[:16] if isinstance(c, str)]
+    node = clean_text(obj.get("node_name"), 40) or "Uptime"
+    version = clean_text(obj.get("version"), 32)
+    caps = [c for c in (clean_text(c, 32) for c in (obj.get("caps") if isinstance(obj.get("caps"), list) else [])[:16]) if c]
     if not database.bind_uptime_source(fp, json.dumps(caps), version, node):
         return  # not pending (an old ACK)
     entry = _pairing.get(fp)

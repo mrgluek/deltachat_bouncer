@@ -129,18 +129,22 @@ def _pair_error(result: dict, a: str, b: str) -> str:
     return f"{result.get('stage') or '?'}: {result.get('error') or 'unknown error'} (call {a} → {b})"
 
 
-def evaluate_cycle(source: str, results: list[tuple[str, str, str, dict]], deferred: dict | None = None) -> None:
+def evaluate_cycle(source: str, results: list[tuple[str, str, str, dict]], deferred: dict | None = None) -> list:
     """Update relay health from one cycle.
 
     ``results``: (target, caller, callee, result) for every pair of the cycle. ``deferred``: relays whose
     failure waits for an Uptime verdict (verdict.py): they are not marked down here, their failure text is
-    put in the dict instead. None (and an empty dict) is the behavior without verdicts.
+    put in the dict instead. None (and an empty dict) is the behavior without verdicts. Returns the relays
+    marked down.
     """
+    downs = []  # relays marked down now (not deferred)
+
     def mark_down(server, error):
         if deferred is not None and server in deferred:
             deferred[server] = error
         else:
             database.set_cmcall_server_status(server, "down", error)
+            downs.append(server)
 
     no_turn = set()
     for _dst, a, b, res in results:
@@ -150,13 +154,13 @@ def evaluate_cycle(source: str, results: list[tuple[str, str, str, dict]], defer
 
     valid = [(dst, a, b, res) for dst, a, b, res in results if not ({a, b} & no_turn)]
     if not valid:
-        return
+        return downs
     any_ok = any(res.get("ok") for *_x, res in valid)
 
     if not any_ok and len(valid) >= 2:
         sample = _pair_error(valid[0][3], valid[0][1], valid[0][2])
         mark_down(source, f"all call checks failed, e.g. {sample}")
-        return
+        return downs
 
     if any_ok:
         _set_ok_or_degraded(source, None)
@@ -172,6 +176,7 @@ def evaluate_cycle(source: str, results: list[tuple[str, str, str, dict]], defer
             _set_ok_or_degraded(dst, _max_loss(res))
         else:
             mark_down(dst, _pair_error(res, a, b))
+    return downs
 
 
 def plan_down(source: str, results: list[tuple[str, str, str, dict]]) -> dict:
@@ -280,7 +285,8 @@ def sync_alerts(bot, accid, servers: list[str], now=None) -> None:
     notices = config.CMCALL_NOTICES
     report_chats = database.get_all_cmping_report_chats() if notices or config.CMCALL_ALERTS else []
     open_events = {e["server"]: e for e in database.get_open_cmcall_events()}
-    statuses = {s: database.get_cmcall_server(s) for s in set(servers) | set(open_events)}
+    all_infos = database.get_all_cmcall_servers()  # one query, not one per server
+    statuses = {s: all_infos.get(s.strip().lower(), {}) for s in set(servers) | set(open_events)}
 
     def publish(event):
         if notices:
@@ -368,15 +374,20 @@ def cmcall_monitor_cycle(bot, accid, run=run_monitor_single) -> None:
         # bound source, `ticket` stays None and the cycle is what it was
         ticket, deferred = None, {}
         if config.VERDICT_ENABLED:
-            planned = plan_down(source, results)
-            ticket = verdict.submit(bot, accid, "cmcall", {h: err for h, (err, cp) in planned.items() if cp},
-                                    total=len(servers))
-            if ticket:
-                deferred = dict.fromkeys(ticket.hosts)
+            try:
+                planned = plan_down(source, results)
+                ticket = verdict.submit(bot, accid, "cmcall", {h: err for h, (err, cp) in planned.items() if cp},
+                                        total=len(servers))
+                if ticket:
+                    deferred = dict.fromkeys(ticket.hosts)
+            except Exception as e:  # never let the verdict feature stop the evaluation: today's path
+                config.logger.error(f"CMCall monitor: verdict request failed, evaluating without it: {e}")
+                ticket, deferred = None, {}
         try:
-            evaluate_cycle(source, results, deferred)
+            downs = evaluate_cycle(source, results, deferred)
             if config.VERDICT_ENABLED:
                 verdict.note_healthy("cmcall", {h for _dst, a, b, res in results if res.get("ok") for h in (a, b)})
+                verdict.note_down("cmcall", downs)
             sync_alerts(bot, accid, servers)
         finally:
             if ticket:

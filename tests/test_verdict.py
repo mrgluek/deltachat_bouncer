@@ -158,12 +158,12 @@ class TestResponseValidation(unittest.TestCase):
                 self.assertTrue(why)
 
     def test_clean_result_is_bounded_and_safe(self):
-        raw = {"host": A, "verdict": "nonsense", "voters": 10 ** 12, "regions": [["n" * 100, "weird", "x", "e" * 200]] * 30,
-               "checks": [{"id": "i" * 100}] * 9}
+        raw = {"host": A, "verdict": "nonsense", "voters": 10 ** 12,
+               "checks": [{"id": "i" * 100, "regions": [["n" * 100, "weird", "x", "e" * 200]] * 30}] * 9}
         res = verdict.clean_result(raw)
         self.assertEqual(res["verdict"], "unknown")
         self.assertEqual(res["voters"], 999)
-        self.assertEqual(len(res["regions"]), verdict.MAX_REGIONS)
+        self.assertEqual(len(res["regions"]), 1)  # the same node in every check: one line
         self.assertEqual(res["regions"][0], ["n" * 40, "unknown", None, "e" * 60])
         self.assertEqual(len(res["checks"]), 3)
 
