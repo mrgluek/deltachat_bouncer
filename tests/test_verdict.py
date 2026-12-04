@@ -106,7 +106,7 @@ class TestWireFormat(unittest.TestCase):
         self.assertEqual(config.VERDICT_CHECKS, ["imaps993", "smtps465"])
         self.assertEqual(config.VERDICT_DEADLINE, 120)
         self.assertFalse(config.VERDICT_SAME_NETWORK)
-        self.assertEqual(config.VERSION, "2.59.1")
+        self.assertEqual(config.VERSION, "2.59.2")
 
 
 class TestDecision(unittest.TestCase):
@@ -319,7 +319,7 @@ class TestPairing(unittest.TestCase):
         _kind, body = verdict.extract_frame(text, 10 ** 5)
         hello = json.loads(body)
         self.assertEqual((hello["v"], hello["token"], hello["name"], hello["version"], hello["caps"]),
-                         (1, "tok_123456789012", "Bouncer", "2.59.1", ["verdict1"]))
+                         (1, "tok_123456789012", "Bouncer", "2.59.2", ["verdict1"]))
         self.assertTrue(self.ack())
         t.join(5)
         row = database.get_uptime_sources()[0]
