@@ -26,9 +26,12 @@ Load: per failing cycle at most one request per source, one ``get_uptime_sources
 read, RPC or send per relay; the answer is applied in one pass (one batched write). The waiter
 sleeps on an Event and never polls.
 """
+import concurrent.futures
 import json
 import re
 import secrets
+import socket
+import ssl
 import threading
 import time
 
@@ -55,6 +58,10 @@ SUSPECT_SHARE = 0.5          # this many suspects or more: our own network is th
 HELLO_RETRY_SECONDS = 120
 ACK_WAIT_SECONDS = 150
 MAX_REGIONS = 9
+PROBE_PORT = 993             # the local reachability gate: TCP + TLS handshake to this port
+PROBE_TIMEOUT = 8            # seconds per host
+PROBE_BATCH_CAP = 20         # seconds for the whole batch
+PROBE_WORKERS = 10
 
 CHECK_LABELS = {"smtp25": "smtp:25", "smtps465": "smtps:465", "tcp587": "tcp:587",
                 "imaps993": "imaps:993", "tcp443": "tcp:443"}
@@ -71,6 +78,7 @@ _last_sent: dict[tuple, float] = {}         # (fingerprint, kind) -> time of the
 _rows: dict[tuple, dict] = {}               # (kind, host) -> verdict row, mirror of cmping_verdicts
 _pairing: dict[str, tuple] = {}             # fingerprint -> (Event, reply chat id)
 _key_warned: dict[str, float] = {}
+_cycle: dict[str, int] = {}                 # kind -> sequence number of the monitor cycle (this process)
 
 
 def reset_state():
@@ -83,6 +91,7 @@ def reset_state():
         _rows.clear()
         _pairing.clear()
         _key_warned.clear()
+        _cycle.clear()
 
 
 # --------------------------------------------------------------------------
@@ -268,6 +277,8 @@ class Ticket:
     def __init__(self, kind, hosts, local, now, deadline_at):
         self.kind, self.hosts, self.local = kind, hosts, local
         self.created, self.deadline_at = now, deadline_at
+        self.cycle = 0               # sequence number of the cycle that asked
+        self.probe: dict[str, str] = {}   # relay -> result of this bot's own check of port 993
         self.reqs: list[Req] = []
         self.answers: dict[str, list[dict]] = {h: [] for h in hosts}
         self.event = threading.Event()
@@ -298,10 +309,10 @@ def _fits(payload) -> bool:
 
 
 def fit_hosts(kind, hosts, now, deadline) -> list:
-    """The longest prefix of `hosts` whose request fits 8 KB (the longest request: crosscheck on, no local map).
+    """The longest prefix of `hosts` whose request fits 8 KB (the longest form: "crosscheck":false, no local map).
     The hosts left out take today's path."""
     hosts = list(hosts)
-    while hosts and not _fits(_request_payload(kind, hosts, [CAP_CROSSCHECK], now, deadline)[1]):
+    while hosts and not _fits(_request_payload(kind, hosts, [], now, deadline)[1]):  # crosscheck false is the longer form
         hosts.pop()
     return hosts
 
@@ -316,6 +327,70 @@ def build_request(kind, hosts, local, caps, now, deadline) -> tuple[str, dict]:
         if not _fits(payload):
             del payload["local"]
     return req_id, payload
+
+
+def begin_cycle(kind: str) -> int:
+    """A monitor cycle of this kind starts: its sequence number. Confirmations of a down relay count only from
+    consecutive cycles, however long a cycle takes. Memory only."""
+    with _lock:
+        _cycle[kind] = _cycle.get(kind, 0) + 1
+        return _cycle[kind]
+
+
+def probe_host(host: str) -> tuple[bool, str]:
+    """This bot's own reachability check of one relay: a TCP connection to port 993 and the TLS handshake (no login,
+    no data), then close. Returns (blocked, text): blocked is True only for a failure at the connection level
+    (timeout, refused, reset, unreachable, DNS failure, handshake timeout or reset). A completed handshake, a
+    certificate error or a TLS alert all mean this node reaches the relay: not blocked. Tests replace this function."""
+    try:
+        with socket.create_connection((host, PROBE_PORT), timeout=PROBE_TIMEOUT) as sock:
+            sock.settimeout(PROBE_TIMEOUT)
+            with ssl.create_default_context().wrap_socket(sock, server_hostname=host):
+                return False, "reached it (TLS handshake completed)"
+    except ssl.SSLCertVerificationError:
+        return False, "reached it (certificate error)"
+    except ssl.SSLEOFError:
+        return True, "connection reset during the TLS handshake"
+    except ssl.SSLError as e:
+        if "timed out" in str(e).lower():
+            return True, "TLS handshake timed out"
+        return False, "reached it (TLS alert)"
+    except socket.gaierror:
+        return True, "DNS lookup failed"
+    except TimeoutError:
+        return True, "connection timed out"
+    except ConnectionRefusedError:
+        return True, "connection refused"
+    except (ConnectionResetError, BrokenPipeError):
+        return True, "connection reset"
+    except OSError:
+        return True, "network unreachable"
+
+
+def probe_suspects(hosts: list[str]) -> dict:
+    """{host: (blocked, text)} for the suspects: one batch, at most PROBE_WORKERS at once, the whole batch capped at
+    PROBE_BATCH_CAP seconds. A host whose probe raised or did not finish is (False, ...): it takes today's path.
+    No database or RPC call; results in memory."""
+    results = {}
+    if not hosts:
+        return results
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(PROBE_WORKERS, len(hosts)),
+                                                 thread_name_prefix="verdict-probe")
+    try:
+        futures = {pool.submit(probe_host, h): h for h in hosts}
+        done, pending = concurrent.futures.wait(futures, timeout=PROBE_BATCH_CAP)
+        for f in done:
+            try:
+                results[futures[f]] = f.result()
+            except Exception as e:
+                config.logger.warning(f"Verdict: probe of {futures[f]} failed ({e}), normal path")
+                results[futures[f]] = (False, "check failed")
+        for f in pending:
+            f.cancel()
+            results[futures[f]] = (False, "check did not finish")
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return results
 
 
 def submit(bot, accid, kind: str, suspects: dict, total: int, now=None, sources=None):
@@ -338,11 +413,23 @@ def submit(bot, accid, kind: str, suspects: dict, total: int, now=None, sources=
     with _lock:
         eligible = [s for s in rows if source_usable(s)][:MAX_SOURCES]
         eligible = [s for s in eligible if now - _last_sent.get((s["fingerprint"], kind), float("-inf")) >= MIN_REQUEST_GAP]
-        if not eligible:
-            return None
+    if not eligible:
+        return None
+    # A request would be sent: now the local gate. A relay stays a suspect only when this bot's own TCP + TLS
+    # check of port 993 fails at the connection level; if it succeeds this node reaches the relay, the failure is
+    # not a network block (login refused, auth backend down, IMAP hanging...) and the relay takes today's path.
+    probes = probe_suspects(hosts)
+    blocked = [h for h in hosts if probes.get(h, (False, ""))[0]]
+    config.logger.info(f"Verdict: own check of port {PROBE_PORT} for {len(hosts)} relay(s): {len(blocked)} not reachable from here")
+    hosts = blocked
+    if not hosts:
+        return None
+    with _lock:
         deadline = config.VERDICT_DEADLINE
         local = {h: suspects[h] for h in hosts}
         ticket = Ticket(kind, hosts, local, now, now + deadline)
+        ticket.cycle = _cycle.get(kind, 0)
+        ticket.probe = {h: clean_text(probes[h][1], 60) for h in hosts}
         sends = []
         for src in eligible:
             req_id, payload = build_request(kind, hosts, local, caps_of(src), now, deadline)
@@ -438,12 +525,14 @@ def _row_detail(answer, ticket, host, node_name) -> str:
     detail["node"] = node_name
     if ticket.local.get(host):
         detail["local"] = ticket.local[host]
+    if ticket.probe.get(host):
+        detail["probe"] = ticket.probe[host]
     return json.dumps(detail, separators=(",", ":"), ensure_ascii=False)
 
 
-def _new_row(kind, host, state, since, now, node_name, detail, streak=0):
+def _new_row(kind, host, state, since, now, node_name, detail, streak=0, cycle=None):
     return {"host": host, "kind": kind, "state": state, "since": since, "checked_at": int(now),
-            "source": node_name, "detail": detail, "streak": streak}
+            "source": node_name, "detail": detail, "streak": streak, "cycle": cycle}
 
 
 def resolve(ticket, now=None):
@@ -516,16 +605,17 @@ def _resolve_host(ticket, backend, host, node_of, writes, deletes, now):
     node = next((node_of[fp] for fp, a in ticket.answers[host] if a is accepted), "")
     detail = _row_detail(accepted, ticket, host, node)
     if backend.is_down(host):
-        streak = (cur["streak"] if _confirming(cur, kind, now) else 0) + 1
+        consecutive = _confirming(cur, kind, now, ticket.cycle)
+        streak = (cur["streak"] if consecutive else 0) + 1
         if streak >= CONFIRMATIONS:
             backend.mark_restored(host, now)
-            writes.append(_new_row(kind, host, "unreachable", int(now), now, node, detail))
+            writes.append(_new_row(kind, host, "unreachable", int(now), now, node, detail, cycle=ticket.cycle))
         else:
-            since = cur["since"] if _confirming(cur, kind, now) else int(now)
-            writes.append(_new_row(kind, host, "confirming", since, now, node, detail, streak))
+            since = cur["since"] if consecutive else int(now)
+            writes.append(_new_row(kind, host, "confirming", since, now, node, detail, streak, ticket.cycle))
     else:
         since = cur["since"] if cur and cur["state"] == "unreachable" else int(now)
-        writes.append(_new_row(kind, host, "unreachable", since, now, node, detail))
+        writes.append(_new_row(kind, host, "unreachable", since, now, node, detail, cycle=ticket.cycle))
 
 
 def _commit(writes, deletes):
@@ -573,10 +663,13 @@ def apply_late(ticket, req, results, now=None):
             cur = _rows.get((kind, host))
         detail = _row_detail(accepted, ticket, host, req.node_name)
         if cur and cur["state"] == "unreachable":
-            writes.append(_new_row(kind, host, "unreachable", cur["since"], now, req.node_name, detail))
-        elif backend.is_down(host) and not (_confirming(cur, kind, now) and cur["streak"] >= 1):
+            writes.append(_new_row(kind, host, "unreachable", cur["since"], now, req.node_name, detail,
+                                   cycle=cur.get("cycle")))
+        elif backend.is_down(host) and not (cur and cur["state"] == "confirming"
+                                            and (cur.get("cycle") or 0) >= ticket.cycle):
+            # the first confirmation, of the cycle that asked; a later cycle's own row is not overwritten
             writes.append(_new_row(kind, host, "confirming", cur["since"] if cur else int(now), now,
-                                   req.node_name, detail, 1))
+                                   req.node_name, detail, 1, ticket.cycle))
     _commit(writes, [])
 
 
@@ -602,13 +695,16 @@ def note_down(kind: str, hosts):
 
 
 def _confirm_window(kind: str) -> float:
-    """How old a 'confirming' row may be and still count: 1.5 cycle intervals, so the confirmations are consecutive."""
+    """Only a guard against a stopped loop: a 'confirming' row older than 3 cycle intervals does not count."""
     interval = config.CMPING_MONITOR_INTERVAL if kind == "cmping" else config.CMCALL_MONITOR_INTERVAL
-    return 1.5 * (interval if interval > 0 else 3600)
+    return 3 * (interval if interval > 0 else 3600)
 
 
-def _confirming(cur, kind, now) -> bool:
-    return bool(cur) and cur["state"] == "confirming" and now - (cur["checked_at"] or 0) <= _confirm_window(kind)
+def _confirming(cur, kind, now, cycle) -> bool:
+    """A 'confirming' row that counts for the cycle `cycle`: the confirmation came from the cycle right before it
+    (consecutive by sequence number, however long a cycle takes), and not longer ago than the stopped-loop guard."""
+    return (bool(cur) and cur["state"] == "confirming" and cur.get("cycle") is not None
+            and cur["cycle"] == cycle - 1 and now - (cur["checked_at"] or 0) <= _confirm_window(kind))
 
 
 def is_source_chat(chat_id) -> bool:
@@ -1005,7 +1101,8 @@ def format_status_block(host, row, now=None) -> str:
              f"since {since} · answer from {node} {_ago(now - (row['checked_at'] or now))}"
              + (f" · checks: {checks}" if checks else ""),
              "🛰️ **Multi-Region Check:**",
-             f"• 📍 **this bot** (Local): 🔴 {d.get('local') or 'check failed'}"]
+             f"• 📍 **this bot** (Local): 🔴 {d.get('local') or 'check failed'}"
+             + (f" — own check of port {PROBE_PORT} from here: {clean_text(d['probe'], 60)}" if d.get("probe") else "")]
     for name, status, latency, err in d.get("regions") or []:
         tail = f"{latency}ms" if status == "up" and latency is not None else (err or status)
         is_local = " (Uptime local)" if name == node else ""

@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -33,6 +34,7 @@ except ImportError:
     verdict = None
 
 N, FAIL = 150, 30
+PROBES, BATCHES = [], []
 RELAYS = [f"relay{i:03d}.example.org" for i in range(N)]
 FAILING = RELAYS[1:FAIL + 1]
 SRC_FP, SRC_CHAT = "A1" * 20, 501
@@ -90,6 +92,24 @@ def setup(verdict_on):
         patches.append(patch("config.VERDICT_ENABLED", verdict_on))
         patches.append(patch("verdict.SPAWN", side_effect=lambda fn, name: None))
         patches.append(patch("dc_helpers._get_contact_fingerprint", return_value=SRC_FP))
+        # the local reachability gate with a fake probe (20 ms each, no network): count and wall time of the batch
+        PROBES.clear()
+        real_batch = verdict.probe_suspects
+
+        def fake_probe(host):
+            threading.Event().wait(0.02)
+            PROBES.append(host)
+            return True, "connection timed out"
+
+        def timed_batch(hosts):
+            t0 = time.perf_counter()
+            out = real_batch(hosts)
+            BATCHES.append((len(hosts), time.perf_counter() - t0))
+            return out
+
+        BATCHES.clear()
+        patches.append(patch("verdict.probe_host", side_effect=fake_probe))
+        patches.append(patch("verdict.probe_suspects", side_effect=timed_batch))
         database.add_uptime_source(SRC_FP, "", "Uptime", SRC_CHAT)
         database.bind_uptime_source(SRC_FP, json.dumps(["verdict1"]), "3.3.0", "Uptime")
         verdict._chats[SRC_CHAT] = SRC_FP
@@ -118,6 +138,9 @@ def failing_cycle(label, verdict_on, answer="up"):
             cmping._cmping_monitor_cycle(bot, 1, "cmping")
     cyc_sends = len(sent)
     out = f"{label}: cycle cpu={cyc.cpu * 1000:.0f} ms reads={cyc.reads} writes={cyc.writes} sends={cyc_sends}"
+    if verdict and verdict_on:
+        out += (f"\n{' ' * len(label)}  local probe: {len(PROBES)} hosts in {len(BATCHES)} batch, wall "
+                f"{sum(w for _n, w in BATCHES) * 1000:.0f} ms (fake probe 20 ms each, 10 workers)")
     if tickets:
         t = tickets[0]
         req = json.loads(verdict.extract_frame(sent[0][1], 10 ** 6)[1])
@@ -138,6 +161,8 @@ def failing_cycle(label, verdict_on, answer="up"):
                 f" writes={cyc.writes + ans.writes + res.writes} sends={cyc_sends})")
     print(out)
     print(f"{' ' * len(label)}  state: {digest()}")
+    for p in reversed(patches):
+        p.stop()
     return bot
 
 
@@ -158,6 +183,8 @@ def cmpinglist(label, with_rows):
     text = sent[-1][1]
     print(f"{label}: cpu={c.cpu * 1000:.0f} ms reads={c.reads} writes={c.writes} sends={len(sent)} "
           f"unreachable lines={text.count('unreachable from this node')}")
+    for p in reversed(patches):
+        p.stop()
 
 
 if __name__ == "__main__":

@@ -374,6 +374,7 @@ def cmcall_monitor_cycle(bot, accid, run=run_monitor_single) -> None:
         # bound source, `ticket` stays None and the cycle is what it was
         ticket, deferred = None, {}
         if config.VERDICT_ENABLED:
+            verdict.begin_cycle("cmcall")
             try:
                 planned = plan_down(source, results)
                 ticket = verdict.submit(bot, accid, "cmcall", {h: err for h, (err, cp) in planned.items() if cp},

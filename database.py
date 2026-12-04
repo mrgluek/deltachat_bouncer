@@ -679,9 +679,14 @@ def init_db():
                 source TEXT,
                 detail TEXT,
                 streak INTEGER DEFAULT 0,
+                cycle INTEGER,
                 PRIMARY KEY (host, kind)
             )
         ''')
+        try:  # rows of a development database made before the column existed
+            cursor.execute("ALTER TABLE cmping_verdicts ADD COLUMN cycle INTEGER")
+        except sqlite3.OperationalError:
+            pass
         # CMCall monitor: down/degraded episodes and their alert messages
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS cmcall_events (
@@ -3171,7 +3176,7 @@ def delete_faq_entry(chat_id: int, tag: str) -> dict | None:
 
 _UPTIME_SOURCE_COLS = ("fingerprint", "addr", "name", "chat_id", "state", "bound_at", "last_ok_at",
                        "fail_streak", "last_error", "version", "caps", "node_name")
-_VERDICT_COLS = ("host", "kind", "state", "since", "checked_at", "source", "detail", "streak")
+_VERDICT_COLS = ("host", "kind", "state", "since", "checked_at", "source", "detail", "streak", "cycle")
 
 
 def add_uptime_source(fingerprint: str, addr: str, name: str, chat_id: int, now: int = None):
@@ -3243,15 +3248,15 @@ def set_cmping_verdicts_many(rows: list[dict], delete: list[tuple[str, str]] = (
     if not rows and not delete:
         return
     data = [(r["host"], r.get("kind", "cmping"), r.get("state"), r.get("since"), r.get("checked_at"),
-             r.get("source"), r.get("detail"), r.get("streak", 0)) for r in rows]
+             r.get("source"), r.get("detail"), r.get("streak", 0), r.get("cycle")) for r in rows]
     with _writer_transaction() as conn:
         cursor = conn.cursor()
         if delete:
             cursor.executemany("DELETE FROM cmping_verdicts WHERE host = ? AND kind = ?", list(delete))
         if data:
             cursor.executemany(
-                "INSERT OR REPLACE INTO cmping_verdicts (host, kind, state, since, checked_at, source, detail, streak) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", data)
+                "INSERT OR REPLACE INTO cmping_verdicts (host, kind, state, since, checked_at, source, detail, streak, cycle) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", data)
 
 
 def get_cmping_verdicts() -> list[dict]:

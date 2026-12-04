@@ -283,6 +283,7 @@ def _cmping_monitor_cycle(bot, accid, cmping_path):
     ticket = None
     deferred = {}  # relay -> failure text, filled where the relay would have been marked down
     if config.VERDICT_ENABLED:
+        verdict.begin_cycle("cmping")  # the sequence number the confirmations of a down relay are counted by
         try:
             planned = plan_failures(source, targets, cycle_results, client_path, any_source_success)
             ticket = verdict.submit(bot, accid, "cmping", {h: err for h, (err, cp) in planned.items() if cp},

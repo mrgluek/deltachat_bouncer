@@ -118,6 +118,10 @@ class World:
         self.fingerprints = {9: SOURCE_FP, 10: SOURCE2_FP}
         enter(patch("dc_helpers._get_contact_fingerprint", side_effect=lambda bot, accid, cid, contact=None: self.fingerprints.get(cid)))
         verdict.reset_state()
+        # no real network in tests: the local reachability gate says "not reachable from here" unless a test decides otherwise
+        self.probed = []
+        self.probe_results = {}
+        enter(patch("verdict.probe_host", side_effect=self._probe))
         enter(patch("verdict.SPAWN", side_effect=lambda fn, name: self.spawned.append((fn, name))))
         real_arm = verdict.arm
 
@@ -151,6 +155,10 @@ class World:
         self.database.DB_PATH = self._old_db_path
         self.tmp.cleanup()
         self.verdict.reset_state()
+
+    def _probe(self, host):
+        self.probed.append(host)
+        return self.probe_results.get(host, (True, "connection timed out"))
 
     # -- sends ---------------------------------------------------------------
 
