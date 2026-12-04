@@ -29,6 +29,7 @@ import config
 import database
 import dc_helpers
 import state
+import verdict
 
 STATUS_ICONS = {
     "ok": "✅",
@@ -84,6 +85,13 @@ def _source_offline(res: dict, source: str) -> bool:
             and f"@{source}" in err)
 
 
+def _client_failure(res: dict, host: str) -> bool:
+    """True when the call failed in the setup stage because `host`'s own test profile never came online:
+    the client path, something Uptime can judge from the relay's mail ports. Failures after the setup
+    (signaling, ICE, media: TURN over UDP) are never of this kind."""
+    return _source_offline(res, host)
+
+
 def run_monitor_single(a: str, b: str, sleep=time.sleep) -> dict:
     """One monitored call a -> b, retried once on a hard failure."""
 
@@ -121,11 +129,23 @@ def _pair_error(result: dict, a: str, b: str) -> str:
     return f"{result.get('stage') or '?'}: {result.get('error') or 'unknown error'} (call {a} → {b})"
 
 
-def evaluate_cycle(source: str, results: list[tuple[str, str, str, dict]]) -> None:
+def evaluate_cycle(source: str, results: list[tuple[str, str, str, dict]], deferred: dict | None = None) -> list:
     """Update relay health from one cycle.
 
-    ``results``: (target, caller, callee, result) for every pair of the cycle.
+    ``results``: (target, caller, callee, result) for every pair of the cycle. ``deferred``: relays whose
+    failure waits for an Uptime verdict (verdict.py): they are not marked down here, their failure text is
+    put in the dict instead. None (and an empty dict) is the behavior without verdicts. Returns the relays
+    marked down.
     """
+    downs = []  # relays marked down now (not deferred)
+
+    def mark_down(server, error):
+        if deferred is not None and server in deferred:
+            deferred[server] = error
+        else:
+            database.set_cmcall_server_status(server, "down", error)
+            downs.append(server)
+
     no_turn = set()
     for _dst, a, b, res in results:
         no_turn |= _no_turn_servers(res, a, b)
@@ -134,13 +154,13 @@ def evaluate_cycle(source: str, results: list[tuple[str, str, str, dict]]) -> No
 
     valid = [(dst, a, b, res) for dst, a, b, res in results if not ({a, b} & no_turn)]
     if not valid:
-        return
+        return downs
     any_ok = any(res.get("ok") for *_x, res in valid)
 
     if not any_ok and len(valid) >= 2:
         sample = _pair_error(valid[0][3], valid[0][1], valid[0][2])
-        database.set_cmcall_server_status(source, "down", f"all call checks failed, e.g. {sample}")
-        return
+        mark_down(source, f"all call checks failed, e.g. {sample}")
+        return downs
 
     if any_ok:
         _set_ok_or_degraded(source, None)
@@ -148,14 +168,61 @@ def evaluate_cycle(source: str, results: list[tuple[str, str, str, dict]]) -> No
     for dst, a, b, res in valid:
         if dst == source:
             if not res.get("ok"):
-                database.set_cmcall_server_status(source, "down", _pair_error(res, a, b))
+                mark_down(source, _pair_error(res, a, b))
             else:
                 _set_ok_or_degraded(source, _max_loss(res))
             continue
         if res.get("ok"):
             _set_ok_or_degraded(dst, _max_loss(res))
         else:
-            database.set_cmcall_server_status(dst, "down", _pair_error(res, a, b))
+            mark_down(dst, _pair_error(res, a, b))
+    return downs
+
+
+def plan_down(source: str, results: list[tuple[str, str, str, dict]]) -> dict:
+    """{relay: (failure text, client path)} for the relays evaluate_cycle would mark down: the same
+    decision, kept in step by a test. Client path: the setup stage failed because that relay's own profile
+    did not come online (for the source of a cycle that failed everywhere: in every call)."""
+    no_turn = set()
+    for _dst, a, b, res in results:
+        no_turn |= _no_turn_servers(res, a, b)
+    valid = [(dst, a, b, res) for dst, a, b, res in results if not ({a, b} & no_turn)]
+    if not valid:
+        return {}
+    if not any(res.get("ok") for *_x, res in valid) and len(valid) >= 2:
+        sample = _pair_error(valid[0][3], valid[0][1], valid[0][2])
+        everywhere = all(_client_failure(res, source) for *_x, res in valid)
+        return {source: (f"all call checks failed, e.g. {sample}", everywhere)}
+    planned = {}
+    for dst, a, b, res in valid:
+        if not res.get("ok"):
+            planned[dst] = (_pair_error(res, a, b), _client_failure(res, dst))
+    return planned
+
+
+class CallBackend:
+    """What verdict.resolve() does to the call health (one read of all statuses, then the existing per-relay writes)."""
+
+    def __init__(self, bot, accid, servers):
+        self.bot, self.accid, self.servers = bot, accid, servers
+        self._infos = {}
+
+    def prepare(self, hosts):
+        self._infos = database.get_all_cmcall_servers()
+
+    def is_down(self, host) -> bool:
+        return (self._infos.get(host, {}) or {}).get("status") == "down"
+
+    def mark_down(self, host, error, now):
+        database.set_cmcall_server_status(host, "down", error)
+        self._infos[host] = {"status": "down"}
+
+    def mark_restored(self, host, now):
+        database.set_cmcall_server_status(host, "ok", None)
+        self._infos[host] = {"status": "ok"}
+
+    def finish(self):
+        sync_alerts(self.bot, self.accid, self.servers)
 
 
 def _set_ok_or_degraded(server: str, loss) -> None:
@@ -218,7 +285,8 @@ def sync_alerts(bot, accid, servers: list[str], now=None) -> None:
     notices = config.CMCALL_NOTICES
     report_chats = database.get_all_cmping_report_chats() if notices or config.CMCALL_ALERTS else []
     open_events = {e["server"]: e for e in database.get_open_cmcall_events()}
-    statuses = {s: database.get_cmcall_server(s) for s in set(servers) | set(open_events)}
+    all_infos = database.get_all_cmcall_servers()  # one query, not one per server
+    statuses = {s: all_infos.get(s.strip().lower(), {}) for s in set(servers) | set(open_events)}
 
     def publish(event):
         if notices:
@@ -302,8 +370,29 @@ def cmcall_monitor_cycle(bot, accid, run=run_monitor_single) -> None:
                 config.logger.info(
                     f"CMCall monitor: profile on {source} is not coming online, skipping the rest of this cycle")
                 break
-        evaluate_cycle(source, results)
-        sync_alerts(bot, accid, servers)
+        # Setup failures of the client path wait for an Uptime verdict (verdict.py); with the flag off, or no
+        # bound source, `ticket` stays None and the cycle is what it was
+        ticket, deferred = None, {}
+        if config.VERDICT_ENABLED:
+            verdict.begin_cycle("cmcall")
+            try:
+                planned = plan_down(source, results)
+                ticket = verdict.submit(bot, accid, "cmcall", {h: err for h, (err, cp) in planned.items() if cp},
+                                        total=len(servers))
+                if ticket:
+                    deferred = dict.fromkeys(ticket.hosts)
+            except Exception as e:  # never let the verdict feature stop the evaluation: today's path
+                config.logger.error(f"CMCall monitor: verdict request failed, evaluating without it: {e}")
+                ticket, deferred = None, {}
+        try:
+            downs = evaluate_cycle(source, results, deferred)
+            if config.VERDICT_ENABLED:
+                verdict.note_healthy("cmcall", {h for _dst, a, b, res in results if res.get("ok") for h in (a, b)})
+                verdict.note_down("cmcall", downs)
+            sync_alerts(bot, accid, servers)
+        finally:
+            if ticket:
+                verdict.arm(ticket, CallBackend(bot, accid, servers), deferred)
     finally:
         with state._monitor_lock:
             state._cmcall_monitor_running = False

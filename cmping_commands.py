@@ -21,6 +21,7 @@ import dc_helpers
 import iplookup
 import relaygeo
 import state
+import verdict
 
 def bg_cmping_worker(bot, accid, chat_id, msg_id, bot_domains, specified_servers):
     # Acquire global lock — only one cmping test at a time
@@ -467,9 +468,18 @@ def cmpinglist_command(bot, accid, event, skip_cooldown: bool = False):
     listed = relaygeo.whitelisted_many(all_servers)  # in the RU mobile whitelist
     call_skipped = database.get_cmcall_skipped()
     call_infos = database.get_all_cmcall_servers()
+    verdict_rows = verdict.read_rows()  # one query (none with the flag off): relays reachable only from elsewhere
+    unreach_ping = verdict_rows.get("cmping", {})
+    unreach_call = verdict_rows.get("cmcall", {})
 
     def format_server_entry(idx, domain):
-        return _format_ping_entry(idx, domain) + f" · {cmcall_monitor.server_badge(domain, call_skipped, call_infos)}"
+        badge = cmcall_monitor.server_badge(domain, call_skipped, call_infos)
+        if domain in unreach_call and domain not in call_skipped:
+            badge = "📞🟠"
+        line = _format_ping_entry(idx, domain) + f" · {badge}"
+        if domain in unreach_ping:
+            line += verdict.format_list_suffix(unreach_ping[domain])
+        return line
 
     def _format_ping_entry(idx, domain):
         fl = relaygeo.flag(domain)
@@ -530,6 +540,9 @@ def cmpinglist_command(bot, accid, event, skip_cooldown: bool = False):
 
     if any(avg is not None for avg, _ in averages.values()):
         lines.append("\n" + _legend(limits, bool(listed)))
+
+    if unreach_ping or unreach_call:
+        lines.append(verdict.LIST_LEGEND)
 
     if config.CMCALL_MONITOR_INTERVAL > 0:
         lines.append(
@@ -608,6 +621,12 @@ def cmpingstatus_command(bot, accid, event):
         matched_servers = None
         lines = ["📊 **CMPing Monitor Status:**\n"]
 
+    # Relays this bot cannot reach but other regions can (Uptime verdict): a block each, before the pairs
+    unreach = verdict.read_rows().get("cmping", {})
+    shown_unreach = [d for d in all_servers if d in unreach and (matched_servers is None or d in matched_servers)]
+    for d in shown_unreach:
+        lines.append(verdict.format_status_block(d, unreach[d], now) + "\n")
+
     # Collect relevant results
     results_to_show = []
     for (src, dst), result in monitor["results"].items():
@@ -680,11 +699,14 @@ def _cmpingfail_impl(bot, accid, event, cmd_name="/cmpingfail"):
         if not state._cmping_server_status:
             for srv in all_servers:
                 state._set_cmping_server_status(srv, True)
+            unreachable = verdict.unreachable_hosts("cmping")
+            if unreachable:
+                unreachable = unreachable - set(database.get_open_cmping_downtimes(sorted(unreachable)))
             for (src, dst), res in state._cmping_last_results.items():
                 if not res.get("success"):
-                    if src in all_servers:
+                    if src in all_servers and src not in unreachable:
                         state._set_cmping_server_status(src, False)
-                    if dst in all_servers:
+                    if dst in all_servers and dst not in unreachable:
                         state._set_cmping_server_status(dst, False)
     monitor = state._snapshot_cmping_state()
 
@@ -955,3 +977,46 @@ def cmpinghistory_command(bot, accid, event):
 # ==========================================
 # VirusTotal URL & File Inspection Subsystem
 # ==========================================
+
+
+# ── Uptime sources: quorum verdicts for "unreachable from this node" (verdict.py) ──
+
+@config.dc_cli.on(events.NewMessage(command="/addsource"))
+def addsource_command(bot, accid, event):
+    """Pair with an Uptime node: /addsource <link> token=<token> [name] (admin; the link and token come
+    from /invitesource on the Uptime node)."""
+    msg = event.msg
+    if not dc_helpers._is_dc_admin(bot, accid, msg.from_id):
+        dc_helpers._send(bot, accid, msg.chat_id, "❌ Only the bot administrator can use /addsource.")
+        return
+    parsed = verdict.parse_addsource(event.payload or "")
+    if not parsed:
+        dc_helpers._send(bot, accid, msg.chat_id, "Usage: /addsource <link> token=<token> [name]\n"
+                         "Send /invitesource to the Uptime node (version 3.3.0 or newer) to get both.")
+        return
+    link, token, name = parsed
+    dc_helpers._send(bot, accid, msg.chat_id, verdict.start_pairing(bot, accid, msg.chat_id, link, token, name))
+
+
+@config.dc_cli.on(events.NewMessage(command="/sources"))
+def sources_command(bot, accid, event):
+    msg = event.msg
+    if not dc_helpers._is_dc_admin(bot, accid, msg.from_id):
+        dc_helpers._send(bot, accid, msg.chat_id, "❌ Only the bot administrator can use /sources.")
+        return
+    dc_helpers._send(bot, accid, msg.chat_id, verdict.format_sources(database.get_uptime_sources()))
+
+
+@config.dc_cli.on(events.NewMessage(command="/rmsource"))
+def rmsource_command(bot, accid, event):
+    msg = event.msg
+    if not dc_helpers._is_dc_admin(bot, accid, msg.from_id):
+        dc_helpers._send(bot, accid, msg.chat_id, "❌ Only the bot administrator can use /rmsource.")
+        return
+    row = verdict.find_source(database.get_uptime_sources(), event.payload or "")
+    if not row:
+        dc_helpers._send(bot, accid, msg.chat_id, "Usage: /rmsource <name | last 8+ digits of the key> (see /sources)")
+        return
+    verdict.remove_source(row)
+    dc_helpers._send(bot, accid, msg.chat_id,
+                     f"✅ Source …{row['fingerprint'][-8:]} removed. Remove this bot there with /rmsource too.")

@@ -217,7 +217,7 @@ class MonitorLocksTests(unittest.TestCase):
     def test_cmping_cycle_stress(self):
         def pair(*args):
             self.outside_lock()
-            return ({"success": True, "checked_at": 1}, {"success": True, "checked_at": 1})
+            return ({"success": True, "checked_at": 1}, {"success": True, "checked_at": 1}, False)
 
         def cycle():
             with state._monitor_lock:

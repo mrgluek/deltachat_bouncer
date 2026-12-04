@@ -41,6 +41,7 @@ import security
 import state
 import stickers
 import transports
+import verdict
 import virustotal
 import web.routes
 from message_dedup import MessageDedup
@@ -648,6 +649,11 @@ def on_start(bot, args):
     except Exception as e:
         config.logger.error(f"Failed to generate QR code: {e}")
     
+    try:
+        verdict.startup()  # source chats and "unreachable" rows (cleared when UPTIME_VERDICT is off)
+    except Exception as e:
+        config.logger.error(f"Uptime verdicts: startup failed, running without them: {e}")
+
     t = threading.Thread(target=moderation._background_monitor_loop, args=(bot, accid), daemon=True)
     t.start()
 
