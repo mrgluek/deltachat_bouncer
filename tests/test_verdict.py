@@ -106,7 +106,7 @@ class TestWireFormat(unittest.TestCase):
         self.assertEqual(config.VERDICT_CHECKS, ["imaps993", "smtps465"])
         self.assertEqual(config.VERDICT_DEADLINE, 120)
         self.assertFalse(config.VERDICT_SAME_NETWORK)
-        self.assertEqual(config.VERSION, "2.59.2")
+        self.assertEqual(config.VERSION, "2.59.3")
 
 
 class TestDecision(unittest.TestCase):
@@ -186,6 +186,28 @@ class TestDroppedAnswers(unittest.TestCase):
 
     def test_valid_answer_is_used(self):
         self.assertTrue(self.w.answer(self.req, {A: "up"}))
+        self.assertEqual(self.answered().count("answered"), 1)
+
+    def _real_msg(self, text, **extra):
+        # A real deltachat2 AttrDict, as the bot gets it from the core
+        from deltachat2 import AttrDict
+        d = {"id": 1, "chat_id": SOURCE_CHAT, "from_id": 9, "text": text, "is_info": False, "quote": None}
+        d.update(extra)
+        return AttrDict(d)
+
+    def test_core_271_message_without_show_padlock_counts_as_encrypted(self):
+        # Core 2.71 removed Message.show_padlock and delivers only encrypted messages
+        text = response_frame(self.req, [result(A)])
+        msg = self._real_msg(text)
+        self.assertFalse(hasattr(msg, "show_padlock"))
+        self.assertTrue(self.w.verdict.on_message(self.w.bot, 1, msg))
+        self.assertEqual(self.answered().count("answered"), 1)
+
+    def test_core_266_show_padlock_still_decides(self):
+        text = response_frame(self.req, [result(A)])
+        self.w.verdict.on_message(self.w.bot, 1, self._real_msg(text, show_padlock=False))
+        self.assertEqual(self.answered().count("answered"), 0)
+        self.w.verdict.on_message(self.w.bot, 1, self._real_msg(text, show_padlock=True))
         self.assertEqual(self.answered().count("answered"), 1)
 
     def test_swallows_everything_in_a_source_chat(self):
@@ -319,7 +341,7 @@ class TestPairing(unittest.TestCase):
         _kind, body = verdict.extract_frame(text, 10 ** 5)
         hello = json.loads(body)
         self.assertEqual((hello["v"], hello["token"], hello["name"], hello["version"], hello["caps"]),
-                         (1, "tok_123456789012", "Bouncer", "2.59.2", ["verdict1"]))
+                         (1, "tok_123456789012", "Bouncer", "2.59.3", ["verdict1"]))
         self.assertTrue(self.ack())
         t.join(5)
         row = database.get_uptime_sources()[0]
