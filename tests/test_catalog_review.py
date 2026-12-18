@@ -594,6 +594,21 @@ class AdminKeyContactTest(unittest.TestCase):
             if os.path.exists(f):
                 os.remove(f)
 
+    def test_core_271_contacts_without_is_key_contact(self):
+        # Core 2.71 removed Contact.is_key_contact (only key contacts are listed): absent = key contact.
+        # Real deltachat2 AttrDict payloads; 2.66 payloads (with the key) keep their meaning.
+        from deltachat2 import AttrDict
+        contacts = {
+            10: AttrDict({"address": "admin@example.org", "is_key_contact": False, "last_seen": 0}),
+            11: AttrDict({"address": "admin@example.org", "last_seen": 900}),
+            12: AttrDict({"address": "admin@example.org", "last_seen": 100}),
+        }
+        self.assertFalse(hasattr(contacts[12], "is_key_contact"))
+        self.bot.rpc.get_contact.side_effect = lambda acc, cid: contacts[cid]
+        self.assertEqual(dc_helpers.admin_key_contact_id(self.bot, 1), 12)  # by fingerprint
+        database.set_admin_fingerprint("")
+        self.assertEqual(dc_helpers.admin_key_contact_id(self.bot, 1), 11)  # latest seen; 10 (2.66 address-only) skipped
+
     def test_prefers_contact_with_admin_fingerprint(self):
         self.assertEqual(dc_helpers.admin_key_contact_id(self.bot, 1), 12)
 

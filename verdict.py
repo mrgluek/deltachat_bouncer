@@ -859,7 +859,7 @@ def _handle_source_message(bot, accid, msg, fp):
     kind, body = parsed
     if kind not in ("HELLO_ACK", "VERDICT_RESP"):
         return
-    if not getattr(msg, "show_padlock", False):
+    if not getattr(msg, "show_padlock", True):  # key gone in core 2.71: absent = encrypted
         config.logger.debug(f"Verdict: unencrypted {kind} from source chat dropped")
         return
     sender_fp = norm_fp(dc_helpers._get_contact_fingerprint(bot, accid, msg.from_id))
