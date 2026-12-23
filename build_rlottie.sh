@@ -26,7 +26,9 @@ sed -i 's/^static constexpr size_t kMaxShapeContentBudget = 15000;$/static const
 grep -qx 'static constexpr size_t kMaxShapeContentBudget = 4000000;' "$work/$budget"
 # no render threads and no model cache: one sticker per process. The image loader stays a separate module that
 # is not installed, so no picture decoder is ever loaded (Telegram stickers have no pictures).
-cmake -S "$work" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DLOTTIE_THREAD=OFF -DLOTTIE_CACHE=OFF >/dev/null
+# CMAKE_POLICY_VERSION_MINIMUM: CMake 4 (GitHub runners) refuses rlottie's old cmake_minimum_required
+cmake -S "$work" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DLOTTIE_THREAD=OFF -DLOTTIE_CACHE=OFF \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 >/dev/null
 cmake --build "$work/build" --target rlottie -- -j"$(nproc)" >/dev/null
 mkdir -p "$out"
 rm -f "$out"/librlottie.so.*     # further copies of the old library in the wheel
