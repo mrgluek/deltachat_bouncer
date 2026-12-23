@@ -1,5 +1,6 @@
 """/sticker with animations: the real converter (sticker_worker.py in its own process) and its limits."""
 import gzip
+import io
 import json
 import os
 import shutil
@@ -49,6 +50,12 @@ def lottie(**extra) -> dict:
                  {"ty": "tr", "p": fixed([0, 0]), "a": fixed([0, 0]), "s": fixed([100, 100]), "r": fixed(0),
                   "o": fixed(100)}]}]}
     return {"v": "5.5.2", "fr": 60, "ip": 0, "op": 180, "w": 512, "h": 512, "layers": [layer], **extra}
+
+
+def plain_tgs() -> bytes:
+    """A .tgs as one reached the bot in production (2026-12-23, halloweenAni_010.tgs): plain Lottie JSON with a
+    "tgs" key, NOT gzipped."""
+    return json.dumps({"tgs": 1, **lottie(nm="pumpkin", ddd=0, assets=[])}, separators=(",", ":")).encode()
 
 
 def moving_frames(count=20, size=(400, 300)):
@@ -204,6 +211,8 @@ class TestConversion(Base):
             "too long": gzip.compress(json.dumps(lottie(op=60 * 60)).encode()),
             "not lottie": gzip.compress(b"hello"),
             "too big a file": b"\x1f\x8b" + b"0" * sticker_worker.MAX_TGS_BYTES,
+            "plain, too big": b'{"tgs":1,' + b" " * sticker_worker.MAX_JSON_BYTES,
+            "plain, image asset": json.dumps({"tgs": 1, **lottie(assets=[{"id": "a", "p": "x.png"}])}).encode(),
         }
         for what, data in bombs.items():
             with self.subTest(what):
@@ -541,10 +550,127 @@ class TestFrames(Base):
         self.assertEqual((note, err), (stickers.NOTE_TRIMMED, ""))
 
 
+class TestPlainTgs(Base):
+    """The production case of 2.60.0: "/sticker" replying, in a group, to a File halloweenAni_010.tgs that is not
+    compressed. It went to Pillow, and the chat got the server's blob path in the error."""
+
+    def reply(self, data, name="halloweenAni_010.tgs", command="sticker_command"):
+        """Runs the real handler; only the RPC and the sending are replaced. (stickers sent, texts sent)."""
+        reset_sticker_state()
+        blobs = os.path.join(self.tmp, "accounts", "6e3bf7ea", "dc.db-blobs")
+        os.makedirs(blobs, exist_ok=True)
+        blob = os.path.join(blobs, "22bf0fb46d352b8cc3ea74925934557" + os.path.splitext(name)[1])
+        with open(blob, "wb") as f:
+            f.write(data)
+        bot = MagicMock()
+        bot.rpc.get_message.return_value = AttrDict(id=339048, file=blob, file_name=name, view_type="File",
+                                                    file_bytes=len(data), download_state="Done")
+        msg = AttrDict(id=339269, chat_id=11, from_id=10, text="/sticker", file=None, file_name=None, file_bytes=0,
+                       view_type="Text", download_state="Done",
+                       quote={"kind": "WithMessage", "message_id": 339048})
+        sent, texts = [], []
+
+        def keep(_bot, _accid, _chat, path, **kwargs):
+            with open(path, "rb") as f:
+                sent.append(f.read())
+
+        with patch("dc_helpers._is_dc_admin", return_value=True), patch("dc_helpers._react"), \
+                patch("stickers._send_sticker", side_effect=keep), \
+                patch("dc_helpers._send", side_effect=lambda _b, _a, _c, text, **kw: texts.append(text)), \
+                patch("threading.Thread", side_effect=test_sticker._make_sync_thread):
+            getattr(stickers, command)(bot, 1, AttrDict(msg=msg, payload=""))
+        for text in texts:
+            self.assert_nothing_of_the_server(text)
+        return sent, texts
+
+    def assert_nothing_of_the_server(self, text):
+        for secret in (self.tmp, "dc.db-blobs", "22bf0fb4", "accounts", "/root", "Traceback", "Error:",
+                       "cannot identify", "Errno"):
+            self.assertNotIn(secret, text)
+
+    @unittest.skipUnless(HAVE_CONVERTER, "rlottie-python, imageio-ffmpeg and Pillow are needed")
+    def test_reply_to_an_uncompressed_tgs_gives_an_animated_sticker(self):
+        for command in ("sticker_command", "stickernobg_command"):
+            with self.subTest(command=command), patch("stickers.open_image") as pillow_in_bot:
+                sent, texts = self.reply(plain_tgs(), command=command)
+                self.assertEqual(texts, [])
+                pillow_in_bot.assert_not_called()
+                self.assertEqual(len(sent), 1)
+                with Image.open(io.BytesIO(sent[0])) as img:
+                    self.assertEqual(img.format, "WEBP")
+                    self.assertGreater(img.n_frames, 20)
+
+    def test_a_tgs_never_reaches_pillow(self):
+        """Whatever is in it and whatever is switched off."""
+        cases = {
+            "compressed": gzip.compress(plain_tgs()), "plain": plain_tgs(), "a picture renamed": b"\x89PNG\r\n",
+            "nonsense": b"hello", "empty": b"",
+        }
+        for what, data in cases.items():
+            for env in ({}, {"STICKER_ANIMATION": "0"}, {"ENABLE_REMBG": "false"}):
+                for command in ("sticker_command", "stickernobg_command"):
+                    with self.subTest(what=what, env=env, command=command), patch.dict(os.environ, env), \
+                            patch("stickers._run_worker", return_value=sticker_worker.EXIT_BAD), \
+                            patch("stickers.open_image") as pillow_in_bot, patch("subprocess.run") as rembg_tool:
+                        sent, texts = self.reply(data, command=command)
+                        pillow_in_bot.assert_not_called()
+                        rembg_tool.assert_not_called()
+                        self.assertEqual(sent, [])
+                        self.assertEqual(len(texts), 1)
+        with patch("stickers.open_image") as pillow_in_bot:
+            ok, error = stickers.convert_to_sticker_webp(os.path.join(self.tmp, "A.TGS"), "out.webp")
+        self.assertFalse(ok)
+        pillow_in_bot.assert_not_called()
+
+    def test_switched_off_or_unavailable_is_said_plainly(self):
+        with patch.dict(os.environ, {"STICKER_ANIMATION": "0"}):
+            _, texts = self.reply(plain_tgs())
+            self.assertEqual(texts, [f"❌ {stickers.ERROR_SWITCHED_OFF}"])
+            _, texts = self.reply(b"\x00\x00\x00\x18ftypisom" + b"0" * 40, name="clip.mp4")
+            self.assertEqual(texts, [f"❌ {stickers.ERROR_SWITCHED_OFF}"])
+        with patch("stickers._run_worker", return_value=sticker_worker.EXIT_UNAVAILABLE) as worker:
+            _, texts = self.reply(plain_tgs())
+        self.assertEqual(texts, [f"❌ {stickers.ERROR_UNAVAILABLE}"])
+        worker.assert_called_once()
+
+    @unittest.skipUnless(HAVE_CONVERTER, "Pillow is needed")
+    def test_a_converter_without_its_library_says_so(self):
+        """sticker_worker.py's own exit status when rlottie cannot be loaded."""
+        src = os.path.join(self.tmp, "a.tgs")
+        with open(src, "wb") as f:
+            f.write(plain_tgs())
+        with patch.dict(sys.modules, {"rlottie_python": None}):
+            with self.assertRaises(sticker_worker.Unavailable):
+                sticker_worker.render_tgs(src, sticker_worker.MAX_BYTES, still=False)
+
+    def test_no_error_shows_paths_or_exception_texts(self):
+        secret = "/root/.config/bouncer/accounts/6e3b/dc.db-blobs/22bf0fb4.jpg"
+        boom = OSError(2, "No such file or directory", secret)
+        failures = {
+            "a picture Pillow cannot read": patch("stickers.open_image", side_effect=boom),
+            "the job": patch("stickers._make_sticker", side_effect=boom),
+            "sending": patch("stickers._make_sticker", side_effect=ValueError(secret)),
+            "download": patch("dc_helpers._get_msg_file_info", side_effect=boom),
+            "rembg tool": patch("subprocess.run", return_value=MagicMock(
+                returncode=1, stderr=f"Traceback: {secret}", stdout=secret)),
+            "rembg tool not started": patch("subprocess.run", side_effect=boom),
+        }
+        for what, failure in failures.items():
+            with self.subTest(what), failure:
+                command = "stickernobg_command" if what.startswith("rembg") else "sticker_command"
+                sent, texts = self.reply(b"not a picture", name="photo.jpg", command=command)
+                self.assertEqual(sent, [])
+                self.assertEqual(len(texts), 1, texts)
+                self.assertNotIn(secret, texts[0])
+
+
 class TestLimits(Base):
     def test_kinds_by_first_bytes(self):
         cases = {
             b"\x1f\x8b\x08\x00" + b"0" * 20: "tgs",
+            b'{"tgs":1,"v":"5.5.2","fr":30}': "tgs",
+            b'\xef\xbb\xbf{"tgs":1}': "tgs",
+            b'{"v":"5.5.2"}': "",
             b"\x00\x00\x00\x18ftypisom" + b"0" * 20: "video",
             b"\x00\x00\x00\x18ftypavif" + b"0" * 20: "",
             b"\x00\x00\x00\x18ftypheic" + b"0" * 20: "",

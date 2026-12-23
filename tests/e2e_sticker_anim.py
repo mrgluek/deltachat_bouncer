@@ -142,6 +142,26 @@ class TestAnimatedStickerReal(unittest.TestCase):
                                           skip_cooldown=True)
             self.check_answer(f"reply to a .tgs, {label}", msg, time.monotonic())
 
+    def test_reply_to_an_uncompressed_tgs_in_a_group(self):
+        """The production failure of 2.60.0: a .tgs that is plain JSON, sent as a File, answered in a group."""
+        from test_sticker_anim import plain_tgs
+        group = self.rpc.create_group_chat(self.bot_acc, "e2e plain tgs", False)
+        invite = self.rpc.get_chat_securejoin_qr_code(self.bot_acc, group)
+        user_group = self.rpc.secure_join(self.user_acc, invite)
+        self.wait(lambda e: e[0] == self.user_acc and e[1] == "IncomingMsg"
+                  and self.rpc.get_message(self.user_acc, e[2].msg_id).chat_id == user_group, "joining the group")
+        path = os.path.join(self.tmp, "halloweenAni_010.tgs")
+        with open(path, "wb") as f:
+            f.write(plain_tgs())
+        quoted = self.rpc.send_msg(self.user_acc, user_group, self.MsgData(file=path, viewtype="File"))
+        self.wait(lambda e: e[0] == self.bot_acc and e[1] == "IncomingMsg", "file at bot")
+        self.rpc.send_msg(self.user_acc, user_group, self.MsgData(text="/sticker", quoted_message_id=quoted))
+        e = self.wait(lambda e: e[0] == self.bot_acc and e[1] == "IncomingMsg", "command at bot")
+        msg = self.rpc.get_message(self.bot_acc, e[2].msg_id)
+        self.stickers.sticker_command(self.bot, self.bot_acc, SimpleNamespace(msg=msg, payload=""),
+                                      skip_cooldown=True)
+        self.check_answer("reply to an uncompressed .tgs, group", msg, time.monotonic())
+
     def test_tgs(self):
         self.round_trip("a.tgs", "File")
 

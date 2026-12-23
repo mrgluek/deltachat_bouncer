@@ -365,7 +365,7 @@ class TestStickerCommands(unittest.TestCase):
                         pil.Image.open.side_effect = bomb("Image too large")
                     ok, error = stickers.convert_to_sticker_webp("image", "out.webp")
                     self.assertFalse(ok)
-                    self.assertIn("Image too large", error)
+                    self.assertEqual(error, stickers.ERROR_IMAGE_SIZE)
 
     def test_convert_to_sticker_webp_resizing(self):
         """Test proportional resize logic and WebP output with PIL mock."""
@@ -430,7 +430,7 @@ class TestStickerCommands(unittest.TestCase):
             success, err = stickers.convert_to_sticker_webp("input.jpg", dest_file, remove_bg=True, max_dim=512)
 
             self.assertFalse(success)
-            self.assertIn("rembg", err)
+            self.assertEqual(err, stickers.ERROR_NOBG_MISSING)
 
     def test_stickernobg_anti_spam_cooldown(self):
         """Verify 15-second cooldown triggers delayed execution for /stickernobg."""
