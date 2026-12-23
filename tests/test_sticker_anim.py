@@ -458,6 +458,8 @@ print(json.dumps({
     "unix": can(lambda: socket.socket(socket.AF_UNIX)),
     "child secret": subprocess.run(["/bin/cat", sys.argv[3]], capture_output=True).returncode == 0,
     "signal the bot": can(lambda: os.kill(os.getppid(), 0)),
+    "truncate": can(lambda: os.truncate(sys.argv[3], 0)),
+    "chmod": can(lambda: os.chmod(sys.argv[2] + "/in", 0)),
 }))
 """
 
@@ -479,7 +481,7 @@ print(json.dumps({
         self.assertNotEqual(got.pop("uid"), 0)
         self.assertEqual(got, {"input": True, "secret": False, "parent environ": False, "write": False,
                                "symlink": False, "tcp": False, "udp": False, "unix": False, "child secret": False,
-                               "signal the bot": False})
+                               "signal the bot": False, "truncate": False, "chmod": False})
 
 
 if __name__ == "__main__":

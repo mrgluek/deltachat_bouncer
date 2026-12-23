@@ -30,14 +30,18 @@ _ARCH = {
     "x86_64": (0xC000003E, {"socket": 41, "connect": 42, "socketpair": 53, "kill": 62, "ptrace": 101,
                             "rt_sigqueueinfo": 129, "tkill": 200, "tgkill": 234, "rt_tgsigqueueinfo": 297,
                             "prlimit64": 302, "process_vm_readv": 310, "process_vm_writev": 311,
-                            "pidfd_send_signal": 424, "io_uring_setup": 425, "pidfd_open": 434, "pidfd_getfd": 438}),
+                            "pidfd_send_signal": 424, "io_uring_setup": 425, "pidfd_open": 434, "pidfd_getfd": 438,
+                            "truncate": 76, "chmod": 90, "fchmod": 91, "fchmodat": 268, "fchmodat2": 452}),
     "aarch64": (0xC00000B7, {"ptrace": 117, "kill": 129, "tkill": 130, "tgkill": 131, "rt_sigqueueinfo": 138,
                              "socket": 198, "socketpair": 199, "connect": 203, "rt_tgsigqueueinfo": 240,
                              "prlimit64": 261, "process_vm_readv": 270, "process_vm_writev": 271,
-                             "pidfd_send_signal": 424, "io_uring_setup": 425, "pidfd_open": 434, "pidfd_getfd": 438}),
+                             "pidfd_send_signal": 424, "io_uring_setup": 425, "pidfd_open": 434, "pidfd_getfd": 438,
+                             "truncate": 45, "fchmod": 52, "fchmodat": 53, "fchmodat2": 452}),
 }
 _DENIED = ("socket", "socketpair", "connect", "io_uring_setup", "ptrace", "process_vm_readv", "process_vm_writev",
-           "kill", "tkill", "rt_sigqueueinfo", "rt_tgsigqueueinfo", "pidfd_open", "pidfd_getfd", "pidfd_send_signal")
+           "kill", "tkill", "rt_sigqueueinfo", "rt_tgsigqueueinfo", "pidfd_open", "pidfd_getfd", "pidfd_send_signal",
+           # Landlock does not cover these: truncate() by path before kernel 6.2, changing modes on any
+           "truncate", "chmod", "fchmod", "fchmodat", "fchmodat2")
 
 
 def drop_root() -> None:
@@ -111,7 +115,8 @@ def _seccomp(libc) -> bool:
     if machine == "x86_64":
         program += [(jge, 0, 1, 0x40000000), (ret, 0, 0, kill)]        # x32 numbers
     for name in _DENIED:
-        program += [(jeq, 0, 1, nr[name]), (ret, 0, 0, deny)]
+        if name in nr:          # aarch64 has no chmod, only fchmodat
+            program += [(jeq, 0, 1, nr[name]), (ret, 0, 0, deny)]
     # tgkill only at itself (abort), prlimit64 only on itself (pid 0); args[0] is at offset 16
     for name, own in (("tgkill", os.getpid()), ("prlimit64", 0)):
         program += [(jeq, 0, 4, nr[name]), (load, 0, 0, 16), (jeq, 1, 0, own), (ret, 0, 0, deny), (ret, 0, 0, allow)]
