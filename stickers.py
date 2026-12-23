@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 
-from image_limits import MAX_IMAGE_BYTES, open_image
+from image_limits import MAX_IMAGE_BYTES, ImageRejected, open_image
 
 from deltachat2 import events, MsgData
 
@@ -54,6 +54,17 @@ NOTE_FAILED = "⚠️ Could not convert the animation, so this one is a still im
 NOTE_NO_SANDBOX = "⚠️ This server cannot convert animations safely (its kernel has no Landlock), so this one is a still image."
 ERROR_NO_SANDBOX = "This server cannot convert .tgs or video safely (its kernel has no Landlock)."
 NOTE_TRIMMED = "ℹ️ Only the beginning of the animation is in the sticker."
+# Everything a chat is told about a failure is one of these fixed texts: never an exception's message, a
+# program's output or a path of the server (those go to the log).
+ERROR_IMAGE = "Invalid or unsupported image file."
+ERROR_IMAGE_SIZE = "Image dimensions are too large (maximum 24 million pixels)."
+ERROR_NOBG = "Background removal failed. Use /sticker to make a sticker with the background preserved."
+ERROR_NOBG_MISSING = ("Background removal requires the 'rembg' package. Use /sticker to create a sticker with "
+                      "the background preserved.")
+ERROR_STICKER = "Failed to create the sticker."
+ERROR_TGS_IS_NO_IMAGE = "A .tgs sticker is an animation, not an image."
+ERROR_SWITCHED_OFF = "Animated stickers are switched off on this server, so .tgs and video cannot be converted."
+ERROR_UNAVAILABLE = "This server cannot convert .tgs or video at the moment."
 ERROR_UNSUPPORTED = "Unsupported, broken or too large animation or video file."
 ERROR_TOO_SLOW = "This animation takes too long to convert."
 ERROR_TOO_SLOW_AGAIN = "This file took too long to convert a moment ago; it is not tried again for 10 minutes."
@@ -92,6 +103,10 @@ def convert_to_sticker_webp(src_path: str, dest_path: str, remove_bg: bool = Fal
     Optionally removes background using rembg in an isolated subprocess if remove_bg=True.
     Returns (success: bool, error_message: str).
     """
+    if _is_tgs(src_path):                  # never an image: neither Pillow nor the rembg tool gets it
+        config.logger.warning(f"Sticker: a .tgs on the image path: {src_path}")
+        return False, ERROR_TGS_IS_NO_IMAGE
+
     if remove_bg:
         enable_rembg = os.getenv("ENABLE_REMBG", "true").strip().lower()
         if enable_rembg in ("0", "false", "off", "no", "disabled"):
@@ -111,15 +126,17 @@ def convert_to_sticker_webp(src_path: str, dest_path: str, remove_bg: bool = Fal
                 res = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
                 if res.returncode == 0:
                     return True, ""
-                err = (res.stderr or res.stdout or "").strip()
-                if not err:
-                    err = f"Subprocess exited with code {res.returncode}"
-                return False, err
+                config.logger.warning(f"sticker_tool ended with {res.returncode}: "
+                                      f"{(res.stderr or res.stdout or '').strip()[-500:]}")
+                # its exit statuses: 4 switched off, 5 rembg is missing
+                if res.returncode == 4:
+                    return False, "Background removal is disabled on this server."
+                return False, ERROR_NOBG_MISSING if res.returncode == 5 else ERROR_NOBG
             except subprocess.TimeoutExpired:
                 return False, "Sticker generation timed out (90s)."
             except Exception as e:
                 config.logger.error(f"Failed to run sticker_tool subprocess: {e}", exc_info=True)
-                return False, f"Failed to generate sticker: {e}"
+                return False, ERROR_NOBG
 
     # In-process handling (default for /sticker without bg removal)
     try:
@@ -176,9 +193,11 @@ def convert_to_sticker_webp(src_path: str, dest_path: str, remove_bg: bool = Fal
                 if os.path.exists(png_path):
                     shutil.move(png_path, dest_path)
             return True, ""
+    except ImageRejected as e:
+        return False, str(e)               # our own text
     except Exception as e:
         config.logger.warning(f"Failed to convert image {src_path} to sticker: {e}")
-        return False, f"Invalid or unsupported image file: {e}"
+        return False, ERROR_IMAGE_SIZE if type(e).__name__.startswith("DecompressionBomb") else ERROR_IMAGE
 
 
 def _send_sticker(bot, accid, chat_id, sticker_path, reply_to_id=None):
@@ -243,14 +262,28 @@ def _gif_is_animated(path: str, max_blocks: int = 400_000) -> bool:
     return True
 
 
-def animation_kind(path: str) -> str:
+def _is_tgs(path: str, name: str = "") -> bool:
+    """A Telegram animation: by its name, or by its first bytes. Usually gzipped Lottie, but plain Lottie JSON
+    with a "tgs" key is sent around as .tgs too."""
+    if path.lower().endswith(".tgs") or (name or "").lower().endswith(".tgs"):
+        return True
+    try:
+        with open(path, "rb") as f:
+            head = f.read(16)
+    except OSError:
+        return False
+    return head[:2] == b"\x1f\x8b" or head.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b'{"tgs"')
+
+
+def animation_kind(path: str, name: str = "") -> str:
     """"tgs", "video", "gif", "webp" for something that moves, "" for everything else (the static path).
-    Looks at the first bytes; a GIF is also walked, to tell a single picture from an animation."""
+    A .tgs goes by its name or first bytes, the others by their first bytes; a GIF is also walked, to tell a
+    single picture from an animation."""
+    if _is_tgs(path, name):
+        return "tgs"
     try:
         with open(path, "rb") as f:
             head = f.read(32)
-        if head[:2] == b"\x1f\x8b":
-            return "tgs"
         if head[:4] == b"RIFF" and head[8:16] == b"WEBPVP8X" and len(head) > 20 and head[20] & 0x02:
             return "webp"
         if head[:6] in (b"GIF87a", b"GIF89a"):
@@ -395,6 +428,8 @@ def _make_animated(kind: str, src: str, temp_dir: str, remove_bg: bool, digest: 
     # -1: our timeout; -SIGXCPU: the converter's CPU limit. Either way the file is too slow.
     if digest and read_code in (-1, -getattr(signal, "SIGXCPU", 24)):
         _remember_timeout(digest)
+    if code == sticker_worker.EXIT_UNAVAILABLE and kind in ("tgs", "video"):
+        return "", "", ERROR_UNAVAILABLE
     if code == sticker_worker.EXIT_NOSANDBOX:
         if kind in ("tgs", "video"):
             return "", "", ERROR_NO_SANDBOX
@@ -421,9 +456,16 @@ class _Place:
             queue.release()
 
 
-def _make_sticker(src: str, temp_dir: str, remove_bg: bool, sender=None, place=None) -> tuple[str, str, str]:
+def _make_sticker(src: str, temp_dir: str, remove_bg: bool, sender=None, place=None,
+                  name: str = "") -> tuple[str, str, str]:
     """(sticker file, note for the user, error)."""
-    kind = animation_kind(src) if animation_enabled() else ""
+    kind = animation_kind(src, name)
+    if kind == "tgs":
+        remove_bg = False  # drawn on a transparent background: rembg has nothing to do with it
+    if not animation_enabled():
+        if kind in ("tgs", "video"):
+            return "", "", ERROR_SWITCHED_OFF
+        kind = ""
     if kind and remove_bg and not _rembg_enabled():
         kind = ""          # the static path says that background removal is off
 
@@ -458,7 +500,8 @@ def _bg_sticker_worker(bot, accid, chat_id, msg_id, file_info, remove_bg, sender
     """Background worker for sticker creation."""
     temp_dir = tempfile.mkdtemp(prefix="dc_sticker_")
     try:
-        sticker_path, note, err_msg = _make_sticker(file_info["path"], temp_dir, remove_bg, sender, place)
+        sticker_path, note, err_msg = _make_sticker(file_info["path"], temp_dir, remove_bg, sender, place,
+                                                    name=file_info.get("filename") or "")
         if not sticker_path:
             dc_helpers._react(bot, accid, msg_id, "❌")
             dc_helpers._send(bot, accid, chat_id, f"❌ {err_msg}", reply_to_id=msg_id)
@@ -471,7 +514,7 @@ def _bg_sticker_worker(bot, accid, chat_id, msg_id, file_info, remove_bg, sender
     except Exception as e:
         config.logger.error(f"Error in _bg_sticker_worker: {e}", exc_info=True)
         dc_helpers._react(bot, accid, msg_id, "❌")
-        dc_helpers._send(bot, accid, chat_id, f"❌ Failed to create sticker: {e}", reply_to_id=msg_id)
+        dc_helpers._send(bot, accid, chat_id, f"❌ {ERROR_STICKER}", reply_to_id=msg_id)
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
@@ -572,6 +615,8 @@ def _sticker_job(bot, accid, msg, quote_msg_id, remove_bg, place):
             _bg_sticker_worker(bot, accid, msg.chat_id, msg.id, file_info, remove_bg, msg.from_id, place)
     except Exception as e:
         config.logger.error(f"Error in _sticker_job: {e}", exc_info=True)
+        dc_helpers._react(bot, accid, msg.id, "❌")
+        dc_helpers._send(bot, accid, msg.chat_id, f"❌ {ERROR_STICKER}", reply_to_id=msg.id)
     finally:
         place.leave()
         dc_helpers.release_sender_slot("sticker", msg.from_id)

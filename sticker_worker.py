@@ -18,7 +18,8 @@ stickers.py starts it with a wall-clock timeout and an almost empty environment.
 The quality ladder and the Lottie checks are the same as in the TG Bridge's sticker_worker.py.
 
 Exit status: 0 written, EXIT_TRIMMED written from the first MAX_SECONDS only, EXIT_UNFIT no rung of the
-ladder gets under MAX_BYTES, EXIT_NOSANDBOX a Linux that cannot confine the converter, EXIT_BAD the rest.
+ladder gets under MAX_BYTES, EXIT_NOSANDBOX a Linux that cannot confine the converter, EXIT_UNAVAILABLE no
+rlottie or ffmpeg, EXIT_BAD the rest.
 """
 import gzip
 import io
@@ -34,12 +35,13 @@ import sticker_sandbox
 EXIT_UNFIT = 3
 EXIT_BAD = 4
 EXIT_NOSANDBOX = 6
+EXIT_UNAVAILABLE = 7                    # rlottie or ffmpeg cannot be loaded: not the file's fault
 EXIT_TRIMMED = 10
 
 MAX_BYTES = 250 * 1024                  # the animated sticker
 MAX_INPUT_BYTES = 25 * 1024 * 1024      # GIF, WebP and video (the image limit of the bot)
-MAX_TGS_BYTES = 1024 * 1024             # a .tgs file (Telegram allows 64 KB)
-MAX_JSON_BYTES = 4 * 1024 * 1024        # a .tgs inflated
+MAX_TGS_BYTES = 1024 * 1024             # a gzipped .tgs file (Telegram allows 64 KB)
+MAX_JSON_BYTES = 4 * 1024 * 1024        # a .tgs inflated, or one that is plain JSON
 MAX_SECONDS = 10.0                      # a longer GIF, WebP or video is cut, a longer Lottie is refused
 MAX_IMAGE_SIDE_PIXELS = 2560 * 2560     # one GIF / WebP frame
 MAX_STILL_PIXELS = 24_000_000           # ... of which only the first is read (the image limit of the bot)
@@ -79,6 +81,10 @@ FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi"
 
 
 class Unfit(Exception):
+    pass
+
+
+class Unavailable(Exception):
     pass
 
 
@@ -228,12 +234,18 @@ def read_image(src: str, side: int, fps: int) -> tuple:
 
 # ---- Lottie (.tgs) ----------------------------------------------------------------------------------
 def load_lottie(data: bytes) -> tuple:
-    """(JSON text, seconds) of a .tgs, or ValueError. Only a self-contained vector animation passes."""
-    with gzip.GzipFile(fileobj=io.BytesIO(data)) as f:
-        raw = f.read(MAX_JSON_BYTES + 1)
-    if len(raw) > MAX_JSON_BYTES:
-        raise ValueError("inflates to too much")
-    anim = json.loads(raw.decode("utf-8"))
+    """(JSON text, seconds) of a .tgs (gzipped Lottie, or the Lottie JSON itself), or ValueError. Only a
+    self-contained vector animation passes."""
+    if data[:2] == b"\x1f\x8b":
+        if len(data) > MAX_TGS_BYTES:
+            raise ValueError("input too large")
+        with gzip.GzipFile(fileobj=io.BytesIO(data)) as f:
+            data = f.read(MAX_JSON_BYTES + 1)
+        if len(data) > MAX_JSON_BYTES:
+            raise ValueError("inflates to too much")
+    elif len(data) > MAX_JSON_BYTES:
+        raise ValueError("input too large")
+    anim = json.loads(data.decode("utf-8-sig"))
     if not isinstance(anim, dict):
         raise ValueError("not a Lottie animation")
     nums = [anim.get(k) for k in ("w", "h", "fr", "ip", "op")]
@@ -252,9 +264,14 @@ def load_lottie(data: bytes) -> tuple:
 
 def render_tgs(src: str, max_bytes: int, still: bool):
     from PIL import Image
-    from rlottie_python import LottieAnimation
+    try:
+        from rlottie_python import LottieAnimation, rlottie_wrapper
+    except ImportError as e:
+        raise Unavailable(f"rlottie-python: {e}") from None
+    if rlottie_wrapper.RLOTTIE_LIB is None:
+        raise Unavailable("the rlottie library cannot be loaded")
     with open(src, "rb") as f:
-        text, seconds = load_lottie(f.read(MAX_TGS_BYTES))
+        text, seconds = load_lottie(f.read(MAX_JSON_BYTES + 1))
     with LottieAnimation.from_data(text) as anim:
         total = anim.lottie_animation_get_totalframe()
         width, height = anim.lottie_animation_get_size()
@@ -344,9 +361,13 @@ def read_pam(stream, max_frames: int) -> list:
 
 def read_video(src: str, side: int, fps: int, limit: int = 0) -> tuple:
     """(frames, durations in ms, trimmed). `limit` reads only that many frames."""
-    import imageio_ffmpeg
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+    except (ImportError, RuntimeError) as e:
+        raise Unavailable(f"ffmpeg: {e}") from None
     wanted = limit or int(MAX_SECONDS * fps)
-    cmd = ffmpeg_command(imageio_ffmpeg.get_ffmpeg_exe(), src, side, fps, wanted + 1)
+    cmd = ffmpeg_command(exe, src, side, fps, wanted + 1)
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL) as proc:
         # no kill(): the sandbox forbids signals. ffmpeg ends after -frames:v, or on the closed pipe after an error.
         try:
@@ -455,7 +476,7 @@ def main(argv: list) -> int:
         elif not confine(src):
             print("cannot confine the converter: no Landlock or seccomp", file=sys.stderr)
             return EXIT_NOSANDBOX
-        if os.path.getsize(src) > (MAX_TGS_BYTES if kind == "tgs" else MAX_INPUT_BYTES):
+        if os.path.getsize(src) > (MAX_JSON_BYTES if kind == "tgs" else MAX_INPUT_BYTES):
             raise ValueError("input too large")
         trimmed = False
         if mode == "still":
@@ -469,6 +490,9 @@ def main(argv: list) -> int:
         out.flush()
     except Unfit:
         return EXIT_UNFIT
+    except Unavailable as e:
+        print(f"Unavailable: {str(e)[:200]}", file=sys.stderr)
+        return EXIT_UNAVAILABLE
     except BaseException as e:      # MemoryError, RecursionError, a broken file: all the same to the caller
         print(f"{type(e).__name__}: {str(e)[:200]}", file=sys.stderr)
         return EXIT_BAD
