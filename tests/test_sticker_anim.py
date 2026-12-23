@@ -18,6 +18,7 @@ os.environ.setdefault("DB_PATH", "test_sticker_anim.db")
 import test_sticker  # noqa: E402  (stubs deltachat2 / deltabot_cli when they are not installed)
 import state  # noqa: E402
 import sticker_worker  # noqa: E402
+import dc_helpers  # noqa: E402
 import stickers  # noqa: E402
 
 try:
@@ -74,8 +75,36 @@ def make_input(folder: str, name: str) -> str:
     return path
 
 
+def built_rlottie() -> bool:
+    """True where build_rlottie.sh replaced the wheel's library (the image and CI)."""
+    try:
+        import rlottie_python
+    except ImportError:
+        return False
+    return os.path.exists(os.path.join(os.path.dirname(rlottie_python.__file__), "librlottie.commit"))
+
+
+def dashed(dash: float) -> dict:
+    """A circle with a dashed stroke; a tiny dash makes a path of more points than rlottie's rasteriser takes."""
+    fixed = lambda v: {"a": 0, "k": v}  # noqa: E731
+    picture = lottie()
+    group = picture["layers"][0]["shapes"][0]["it"]
+    group[1] = {"ty": "st", "c": fixed([1, 0, 0, 1]), "o": fixed(100), "w": fixed(10),
+                "d": [{"n": "d", "v": fixed(dash)}, {"n": "g", "v": fixed(dash)}]}
+    return picture
+
+
+def reset_sticker_state():
+    state._sender_pending.clear()
+    state._chat_sticker_anti_spam.clear()
+    state._chat_stickernobg_anti_spam.clear()
+    stickers._timed_out.clear()
+    stickers._animating.clear()
+
+
 class Base(unittest.TestCase):
     def setUp(self):
+        reset_sticker_state()
         self.tmp = tempfile.mkdtemp(prefix="dc_test_anim_")
 
     def tearDown(self):
@@ -222,6 +251,263 @@ class TestConversion(Base):
         with Image.open(path) as img:
             self.assertEqual((img.format, max(img.size), getattr(img, "n_frames", 1)), ("WEBP", 512, 1))
 
+    def test_bot_never_decodes_a_gif_or_webp_the_converter_failed_on(self):
+        """A file that crashes the confined converter must not be opened by Pillow in the bot."""
+        for name in ("a.gif", "a.webp"):
+            src = make_input(self.tmp, name)
+            real = stickers._run_worker
+
+            def crash(mode, *args):
+                return -11 if mode == "anim" else real(mode, *args)
+
+            opened = []
+            real_open = stickers.open_image
+
+            def spy(path):
+                opened.append(os.path.basename(path))
+                return real_open(path)
+
+            with patch("stickers._run_worker", side_effect=crash), patch("stickers.open_image", side_effect=spy), \
+                    patch("PIL.Image.open", wraps=Image.open) as pil:
+                path, note, err = stickers._make_sticker(src, self.out(name + ".d"), False)
+            self.assertEqual((note, err), (stickers.NOTE_FAILED, ""), name)
+            self.assertTrue(path)
+            self.assertEqual(opened, ["frame.png"], name)
+            self.assertNotIn(src, [c.args[0] for c in pil.call_args_list])
+
+    def test_crash_in_both_runs_is_an_error_not_a_decode_in_the_bot(self):
+        src = make_input(self.tmp, "a.gif")
+        with patch("stickers._run_worker", return_value=-11), patch("stickers.convert_to_sticker_webp") as static:
+            path, _, err = stickers._make_sticker(src, self.out(), False)
+        static.assert_not_called()
+        self.assertEqual((path, err), ("", stickers.ERROR_TOO_SLOW))
+
+    def test_the_note_about_cutting_does_not_name_a_length(self):
+        self.assertNotRegex(stickers.NOTE_TRIMMED, r"\d")
+
+    @unittest.skipUnless(built_rlottie(), "the wheel's library has the hang; build_rlottie.sh fixes it")
+    def test_a_path_with_too_many_points_does_not_hang(self):
+        src = os.path.join(self.tmp, "dash.tgs")
+        with open(src, "wb") as f:
+            f.write(gzip.compress(json.dumps(dashed(0.01)).encode()))
+        started = time.monotonic()
+        code = stickers._run_worker("anim", "tgs", src, os.path.join(self.out(), "x.webp"))
+        self.assertNotEqual(code, -1)
+        self.assertLess(time.monotonic() - started, stickers.ANIMATION_TGS_TIMEOUT)
+
+
+class TestGifWalk(Base):
+    @unittest.skipUnless(HAVE_CONVERTER, "Pillow is needed")
+    def test_counts_pictures_without_a_decoder(self):
+        for count, expected in ((1, False), (2, True), (20, True)):
+            path = os.path.join(self.tmp, f"{count}.gif")
+            frames = moving_frames(count)
+            frames[0].save(path, save_all=count > 1, append_images=frames[1:], duration=100, loop=0, comment=b"x" * 600)
+            with patch("PIL.Image.open") as pil:
+                self.assertEqual(stickers._gif_is_animated(path), expected, count)
+            pil.assert_not_called()
+
+    def test_broken_and_endless_files(self):
+        cases = {b"GIF89a": False, b"GIF89a" + b"\0" * 7: False, b"GIF89a" + b"\0" * 7 + b",": False,
+                 b"GIF89a" + b"\0" * 7 + b"!\xfe" + b"\x01a" * 100: True}
+        for i, (data, expected) in enumerate(cases.items()):
+            path = os.path.join(self.tmp, str(i))
+            with open(path, "wb") as f:
+                f.write(data)
+            self.assertEqual(stickers._gif_is_animated(path, max_blocks=50), expected, data[:20])
+
+
+class TestQueues(Base):
+    """One sender, one kind of job or one bad file must not switch /sticker off for everyone else."""
+
+    def command(self, sender, chat, remove_bg=False, bot=None):
+        msg = AttrDict(id=chat, chat_id=chat, from_id=sender, file="/x.gif", file_name="x.gif", file_bytes=5,
+                       quote=None)
+        handler = stickers.stickernobg_command if remove_bg else stickers.sticker_command
+        handler(bot or MagicMock(), 1, AttrDict(msg=msg, payload=""))
+
+    def held_threads(self):
+        """Threads that are accepted and never run: their places stay taken."""
+        started = []
+        return started, patch("threading.Thread",
+                              side_effect=lambda **kw: started.append(kw) or MagicMock())
+
+    def run_held(self, started):
+        with patch("dc_helpers._get_msg_file_info", return_value=None), patch("dc_helpers._send"):
+            for kw in started:
+                kw["target"](*kw["args"])
+
+    def test_one_sender_holds_two_places_and_gets_them_back(self):
+        started, threads = self.held_threads()
+        with patch("dc_helpers._is_dc_admin", return_value=True), patch("dc_helpers._send") as send, threads:
+            for chat in range(5):
+                self.command(7, 500 + chat)
+            self.command(8, 600)                       # somebody else is not affected
+        self.assertEqual(len(started), 3)
+        self.assertEqual(send.call_count, 3)
+        self.assertIn("already have stickers", send.call_args[0][3])
+        self.run_held(started)
+        self.assertEqual(state._sender_pending, {})
+
+    def test_stickernobg_cannot_use_up_the_places_of_sticker(self):
+        started, threads = self.held_threads()
+        with patch("dc_helpers._is_dc_admin", return_value=True), patch("dc_helpers._send") as send, threads:
+            for sender in range(stickers.NOBG_MAX_JOBS + 4):
+                self.command(100 + sender, 700 + sender, remove_bg=True)
+            self.assertEqual(len(started), stickers.NOBG_MAX_JOBS)
+            send.reset_mock()
+            for sender in range(stickers.STICKER_MAX_JOBS):
+                self.command(200 + sender, 800 + sender)
+            send.assert_not_called()
+        self.run_held(started)
+        for queue, size in ((stickers._sticker_jobs, stickers.STICKER_MAX_JOBS),
+                            (stickers._nobg_jobs, stickers.NOBG_MAX_JOBS)):
+            self.assertEqual([queue.acquire(blocking=False) for _ in range(size + 1)], [True] * size + [False])
+            for _ in range(size):
+                queue.release()
+
+    def files(self, count):
+        paths = []
+        for i in range(count):
+            path = os.path.join(self.tmp, f"{i}.tgs")
+            with open(path, "wb") as f:
+                f.write(b"\x1f\x8b" + bytes([i]))
+            paths.append(path)
+        return paths
+
+    def test_waiting_animations_free_the_picture_places_and_one_sender_has_one(self):
+        release, running = threading.Event(), threading.Event()
+
+        def slow(*args):
+            running.set()
+            release.wait(10)
+            return "s", "", ""
+
+        results, places = [], [stickers._Place(MagicMock()) for _ in range(3)]
+        queues = [p._queue for p in places]
+        paths = self.files(3)
+        with patch("stickers._make_animated", side_effect=slow):
+            first = threading.Thread(target=lambda: stickers._make_sticker(paths[0], self.tmp, False, 1, places[0]))
+            first.start()
+            self.assertTrue(running.wait(10))
+            queues[0].release.assert_called_once()      # converting: no longer a picture sticker
+            results.append(stickers._make_sticker(paths[1], self.tmp, False, 1, places[1]))
+            self.assertIn("already have an animated", results[0][2])
+            queues[1].release.assert_not_called()
+            other = threading.Thread(target=lambda: stickers._make_sticker(paths[2], self.tmp, False, 2, places[2]))
+            other.start()
+            deadline = time.time() + 10
+            while not queues[2].release.called and time.time() < deadline:
+                time.sleep(0.01)
+            queues[2].release.assert_called_once()      # waiting for the slot, not holding a picture place
+            release.set()
+            first.join(10)
+            other.join(10)
+        self.assertEqual(stickers._animating, set())
+
+    def test_the_rembg_lock_is_held_only_while_rembg_runs(self):
+        held = []
+
+        def worker(mode, kind, src, dest):
+            held.append((mode, state._rembg_global_lock.locked()))
+            with open(dest, "wb") as f:
+                f.write(b"x")
+            return 0
+
+        with patch("stickers._run_worker", side_effect=worker):
+            stickers._make_animated("video", "v.mp4", self.tmp, True)
+            stickers._make_animated("tgs", "a.tgs", self.tmp, True)
+        self.assertEqual(held, [("frames", False), ("nobg", True), ("anim", False)])
+
+    def test_plain_nobg_is_not_blocked_by_an_animation_that_decodes(self):
+        decoding, release = threading.Event(), threading.Event()
+
+        def worker(mode, *args):
+            decoding.set()
+            release.wait(10)
+            return sticker_worker.EXIT_BAD
+
+        anim = self.files(1)[0]
+        with patch("stickers._run_worker", side_effect=worker):
+            job = threading.Thread(target=lambda: stickers._make_sticker(anim, self.tmp, True, 1))
+            job.start()
+            self.assertTrue(decoding.wait(10))
+            with patch("stickers.animation_kind", return_value=""), \
+                    patch("stickers.convert_to_sticker_webp", return_value=(True, "")):
+                done = []
+                photo = threading.Thread(target=lambda: done.append(
+                    stickers._make_sticker("photo.jpg", self.out(), True, 2)))
+                photo.start()
+                photo.join(5)                  # must not wait for the animation that is decoding
+            path = done and done[0][0]
+            self.assertTrue(path)
+            release.set()
+            job.join(10)
+
+    def test_a_file_that_ran_out_of_time_is_refused_for_ten_minutes(self):
+        src = self.files(1)[0]
+        with patch("stickers._run_worker", return_value=-1) as worker:
+            _, _, err = stickers._make_sticker(src, self.out("1"), False, 1)
+            self.assertEqual(err, stickers.ERROR_TOO_SLOW)
+            self.assertEqual([c.args[0] for c in worker.call_args_list], ["anim", "still"])
+            worker.reset_mock()
+            _, _, err = stickers._make_sticker(src, self.out("2"), False, 2)      # another account, same file
+            self.assertEqual(err, stickers.ERROR_TOO_SLOW_AGAIN)
+            worker.assert_not_called()
+            with patch("time.monotonic", return_value=time.monotonic() + stickers.TIMEOUT_MEMORY_SECONDS + 1):
+                stickers._make_sticker(src, self.out("3"), False, 2)
+            self.assertTrue(worker.called)
+
+    def test_only_a_timeout_of_the_file_is_remembered(self):
+        src = self.files(1)[0]
+        for code in (sticker_worker.EXIT_BAD, sticker_worker.EXIT_UNFIT, -11, sticker_worker.EXIT_NOSANDBOX):
+            with patch("stickers._run_worker", return_value=code):
+                stickers._make_sticker(src, self.out(), False)
+            self.assertEqual(stickers._timed_out, {}, code)
+
+        def slow_rembg(mode, *args):
+            return -1 if mode == "nobg" else 0 if mode == "frames" else sticker_worker.EXIT_BAD
+
+        with patch("stickers._run_worker", side_effect=slow_rembg):
+            stickers._make_animated("video", src, self.out(), True, "nobg-slow")
+        self.assertEqual(stickers._timed_out, {})
+        for i in range(stickers.TIMEOUT_MEMORY_SIZE + 10):
+            stickers._remember_timeout(str(i))
+        self.assertEqual(len(stickers._timed_out), stickers.TIMEOUT_MEMORY_SIZE)
+
+    @unittest.skipIf(not hasattr(os, "killpg"), "process groups are POSIX")
+    def test_nothing_of_the_converter_outlives_it(self):
+        """A child left behind by the converter is killed, also when the converter ends normally."""
+        pid_file = os.path.join(self.tmp, "pid")
+        fake = os.path.join(self.tmp, "fake_worker.py")
+        with open(fake, "w") as f:
+            f.write("import subprocess, sys\n"
+                    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                    f"open({pid_file!r}, 'w').write(str(p.pid))\n"
+                    "sys.exit(4)\n")
+        src = self.files(1)[0]
+        with patch.object(sticker_worker, "__file__", fake):
+            self.assertEqual(stickers._run_worker("anim", "tgs", src, os.path.join(self.out(), "x")), 4)
+        with open(pid_file) as f:
+            pid = int(f.read())
+
+        def alive():
+            try:
+                with open(f"/proc/{pid}/stat") as f:
+                    return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+            except FileNotFoundError:
+                pass
+            try:
+                os.kill(pid, 0)
+                return not sys.platform.startswith("linux")
+            except ProcessLookupError:
+                return False
+
+        deadline = time.time() + 10
+        while alive() and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(alive())
+
 
 class TestFrames(Base):
     """The raw frames between the confined decoder and background removal."""
@@ -288,6 +574,14 @@ class TestLimits(Base):
         for option in ("-format_whitelist", "-codec_whitelist", "-max_pixels", "-t"):
             self.assertIn(option, cmd)
 
+    def test_no_priority_or_group_syscall_is_left_open(self):
+        import sticker_sandbox
+        for machine, (_arch, numbers) in sticker_sandbox._ARCH.items():
+            for name in ("shmget", "semget", "msgget", "mq_open", "memfd_create", "setsid", "setpgid", "setpriority",
+                         "sched_setscheduler", "sched_setparam", "sched_setattr", "sched_setaffinity", "ioprio_set"):
+                self.assertIn(name, sticker_sandbox._DENIED)
+                self.assertIn(name, numbers, f"{machine}: {name}")
+
     def test_converter_gets_no_secrets(self):
         with patch.dict(os.environ, {"VIRUSTOTAL_API_KEY": "secret", "DB_PATH": "/data/bouncer.db",
                                      "U2NET_HOME": "/data/u2net"}):
@@ -300,8 +594,11 @@ class TestLimits(Base):
         """30 requests at once: at most one converter runs, at most ANIMATION_MAX_JOBS are accepted."""
         lock, running, peak, calls = threading.Lock(), [0], [0], [0]
         release, results = threading.Event(), []
+        src = os.path.join(self.tmp, "x.gif")
+        with open(src, "wb") as f:
+            f.write(b"x")
 
-        def convert(kind, src, temp_dir, remove_bg):
+        def convert(kind, src, temp_dir, remove_bg, digest):
             with lock:
                 running[0] += 1
                 calls[0] += 1
@@ -312,7 +609,7 @@ class TestLimits(Base):
             return "sticker", "", ""
 
         with patch("stickers.animation_kind", return_value="gif"), patch("stickers._make_animated", side_effect=convert):
-            threads = [threading.Thread(target=lambda: results.append(stickers._make_sticker("x", self.tmp, False)))
+            threads = [threading.Thread(target=lambda: results.append(stickers._make_sticker(src, self.tmp, False)))
                        for _ in range(30)]
             for t in threads:
                 t.start()
@@ -330,19 +627,7 @@ class TestLimits(Base):
         # every slot was given back
         with patch("stickers.animation_kind", return_value="gif"), patch("stickers._make_animated", return_value=("s", "", "")):
             for _ in range(stickers.ANIMATION_MAX_JOBS + 1):
-                self.assertEqual(stickers._make_sticker("x", self.tmp, False)[0], "s")
-
-    def test_animated_nobg_holds_the_rembg_lock(self):
-        held = []
-
-        def convert(*args):
-            held.append(state._rembg_global_lock.locked())
-            return "s", "", ""
-
-        with patch("stickers.animation_kind", return_value="gif"), patch("stickers._make_animated", side_effect=convert), \
-                patch.dict(os.environ, {"ENABLE_REMBG": "true"}):
-            stickers._make_sticker("x", self.tmp, True)
-        self.assertEqual(held, [True])
+                self.assertEqual(stickers._make_sticker(src, self.tmp, False)[0], "s")
 
     def test_switched_off(self):
         for env, remove_bg in (({"STICKER_ANIMATION": "0"}, False), ({"ENABLE_REMBG": "false"}, True)):
@@ -401,11 +686,11 @@ class TestLimits(Base):
         stickers._sticker_jobs.release()          # the mocked thread never ran
 
     def test_bounded_number_of_sticker_jobs(self):
-        msg = AttrDict(id=1, chat_id=402, from_id=10, file="/x.gif", file_name="x.gif", file_bytes=5, quote=None)
-        state._chat_sticker_anti_spam.clear()
         with patch("dc_helpers._is_dc_admin", return_value=True), patch("dc_helpers._send") as send, \
                 patch("threading.Thread") as thread:
-            for _ in range(stickers.STICKER_MAX_JOBS + 3):
+            for sender in range(stickers.STICKER_MAX_JOBS + 3):
+                msg = AttrDict(id=1, chat_id=4000 + sender, from_id=sender, file="/x.gif", file_name="x.gif",
+                               file_bytes=5, quote=None)
                 stickers.sticker_command(MagicMock(), 1, AttrDict(msg=msg, payload=""))
         self.assertEqual(thread.call_count, stickers.STICKER_MAX_JOBS)
         self.assertEqual(send.call_count, 3)
@@ -435,7 +720,7 @@ class TestSandbox(Base):
     """What the converter can still do after confine(), tried in a process of its own."""
 
     PROBE = """
-import json, os, socket, subprocess, sys
+import ctypes, json, os, socket, subprocess, sys
 sys.path.insert(0, sys.argv[1])
 import sticker_sandbox
 sticker_sandbox.drop_root()
@@ -446,6 +731,10 @@ def can(f):
         return True
     except (OSError, subprocess.SubprocessError):
         return False
+libc = ctypes.CDLL(None, use_errno=True)
+def call(result):
+    if result == -1:
+        raise OSError(ctypes.get_errno(), "")
 print(json.dumps({
     "confined": confined, "uid": os.geteuid(),
     "input": can(lambda: open(sys.argv[2] + "/in").read()),
@@ -460,6 +749,18 @@ print(json.dumps({
     "signal the bot": can(lambda: os.kill(os.getppid(), 0)),
     "truncate": can(lambda: os.truncate(sys.argv[3], 0)),
     "chmod": can(lambda: os.chmod(sys.argv[2] + "/in", 0)),
+    "shared memory": can(lambda: call(libc.shmget(0, 1 << 20, 0o1600))),
+    "semaphores": can(lambda: call(libc.semget(0, 1, 0o1600))),
+    "message queue": can(lambda: call(libc.msgget(0, 0o1600))),
+    "posix queue": can(lambda: call(libc.mq_open(b"/probe", os.O_CREAT | os.O_RDWR, 0o600, None))),
+    "memfd": can(lambda: os.memfd_create("probe")),
+    "new session": can(os.setsid),
+    "new group": can(lambda: os.setpgid(0, 0)),
+    "slow the bot": can(lambda: os.setpriority(os.PRIO_PROCESS, os.getppid(), 19)),
+    "idle the bot": can(lambda: os.sched_setscheduler(os.getppid(), os.SCHED_IDLE, os.sched_param(0))),
+    "pin the bot": can(lambda: os.sched_setaffinity(os.getppid(), {0})),
+    "child new session": subprocess.run([sys.executable, "-c", "import os; os.setsid()"],
+                                        capture_output=True).returncode == 0,
 }))
 """
 
@@ -481,7 +782,10 @@ print(json.dumps({
         self.assertNotEqual(got.pop("uid"), 0)
         self.assertEqual(got, {"input": True, "secret": False, "parent environ": False, "write": False,
                                "symlink": False, "tcp": False, "udp": False, "unix": False, "child secret": False,
-                               "signal the bot": False, "truncate": False, "chmod": False})
+                               "signal the bot": False, "truncate": False, "chmod": False, "shared memory": False,
+                               "semaphores": False, "message queue": False, "posix queue": False, "memfd": False,
+                               "new session": False, "new group": False, "slow the bot": False,
+                               "idle the bot": False, "pin the bot": False, "child new session": False})
 
 
 if __name__ == "__main__":

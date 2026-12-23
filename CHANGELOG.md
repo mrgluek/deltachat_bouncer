@@ -11,14 +11,18 @@ All notable changes to this project will be documented in this file.
 - `STICKER_ANIMATION=0` switches animation off.
 
 ### Security
-- `/sticker` is open to everyone, so the converter (`sticker_worker.py`) assumes its libraries can be exploited. It runs in its own process with an almost empty environment and, before it reads the file, drops to nobody and confines itself (`sticker_sandbox.py`: Landlock, seccomp): no sockets, no access to the bot's data, no writable directory, no truncate or chmod, no signals to other processes. Without Landlock it converts nothing. Its output is read from stdout, bounded and checked. Memory 512 MB, CPU 30 s, wall clock 20 s for `.tgs` and 30 s for the rest; `.tgs` is inflated to 4 MB at most, rlottie gets the re-serialised JSON that was checked (a repeated key cannot hide an image asset), ffmpeg reads local files only, in three containers, with a short list of decoders.
-- `/stickernobg` on an animation decodes the file in the confined process and gives rembg only the raw frames.
+- `/sticker` is open to everyone, so the converter (`sticker_worker.py`) assumes its libraries can be exploited. It runs in its own process with an almost empty environment and, before it reads the file, drops to nobody and confines itself (`sticker_sandbox.py`: Landlock, seccomp): no sockets, no access to the bot's data, no writable directory, no truncate or chmod, no signals to other processes. Without Landlock it converts nothing. Its output is read from stdout, bounded and checked. Memory 512 MB, CPU 30 s, wall clock 10 s for `.tgs` and 30 s for the rest (5 s more for the still fallback); The confined process cannot change any process's priority or CPUs, create shared memory, queues or memfds, or leave its process group, and the group is killed when it ends. `.tgs` is inflated to 4 MB at most, rlottie gets the re-serialised JSON that was checked (a repeated key cannot hide an image asset), ffmpeg reads local files only, in three containers, with a short list of decoders.
+- `/stickernobg` on an animation decodes the file in the confined process and gives rembg only the raw frames. The still fallback of a failed animation is made the same way: the bot never opens a file the converter failed on.
+- One sender cannot switch stickers off for others: `QUEUE_MAX_PER_SENDER` (2) `/sticker*` jobs per sender and one animation; a file that ran out of time is refused for 10 minutes, whoever sends it. Plain `/sticker`, `/stickernobg` and animations have separate queues (16, 8, 5), and the rembg lock is held only while rembg runs.
+- rlottie: a path of more than 32767 points made the upstream library wait for itself for ever; patched in `build_rlottie.sh`.
 
 ### Changed
-- The attachment of a `/sticker` command is now downloaded in the background thread, so a slow download no longer holds up other chats. At most 16 sticker commands are worked on at once, and attachments over 25 MB are not downloaded.
+- The attachment of a `/sticker` command is now downloaded in the background thread, so a slow download no longer holds up other chats. Attachments over 25 MB are not downloaded.
+- `update.sh` records the commit of the last successful build in `.deployed` and builds again when it differs, so a failed build is retried by the next run. The first run of the new script rebuilds once (from the cache).
+- The image imports rembg at build time, so the first `/stickernobg` of a new image does not compile numba kernels.
 
 ### Load
-- What runs how often: only a user's `/sticker` command, no timer, no database or config read per frame. An animated input costs one converter process (two for `/stickernobg`), one at a time for the whole bot, at most 5 jobs running or waiting; the next one is told to try again. The 5 s / 15 s cooldown per chat is unchanged. Still images take the same path as before.
+- What runs how often: only a user's `/sticker` command, no timer, no database or config read per frame. An animated input costs one converter process (two for `/stickernobg`), one at a time for the whole bot, at most 5 animations running or waiting; the next one is told to try again. The 5 s / 15 s cooldown per chat is unchanged. Still images take the same path as before.
 - Measured on the production server (de2, x86_64, EPYC 7742) in the image built there, `--cpus 2 --memory 2g`:
 
   | Input | Wall | CPU | Peak RSS |
@@ -32,7 +36,7 @@ All notable changes to this project will be documented in this file.
   | `/stickernobg`: GIF, WebP or MP4 of 3 s | 9-15 s | 16-28 s | 550 MB |
   | `/stickernobg`: 10 s video / 4K60 video | 23 / 30 s | 40 / 48 s | 560 MB |
 
-  The first `/stickernobg` animation in a new container took 65 s (model download and compile).
+  The first `/stickernobg` animation in a new container took 65 s (model download and compile) before the build-time import; with it, 9 s instead of 22-48 s on arm64 with the model present.
 
 ## [2.59.4] - 2026-12-18
 

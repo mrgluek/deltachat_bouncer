@@ -24,6 +24,12 @@ budget=src/lottie/lottieitem.cpp
 grep -qx 'static constexpr size_t kMaxShapeContentBudget = 15000;' "$work/$budget"
 sed -i 's/^static constexpr size_t kMaxShapeContentBudget = 15000;$/static constexpr size_t kMaxShapeContentBudget = 4000000;/' "$work/$budget"
 grep -qx 'static constexpr size_t kMaxShapeContentBudget = 4000000;' "$work/$budget"
+# And one upstream bug: a path of more than 32767 points returns without notify(), and the thread then waits
+# for itself for ever (a 270-byte .tgs with a dash of 0.01 does it).
+raster=src/vector/vraster.cpp
+test "$(grep -cx '            mPath.points().size() + mPath.segments() > SHRT_MAX) {' "$work/$raster")" = 1
+sed -i '/^            mPath.points().size() + mPath.segments() > SHRT_MAX) {$/a\            mPath = VPath(); mRle.notify();' "$work/$raster"
+grep -A1 -x '            mPath.points().size() + mPath.segments() > SHRT_MAX) {' "$work/$raster" | grep -qx '            mPath = VPath(); mRle.notify();'
 # no render threads and no model cache: one sticker per process. The image loader stays a separate module that
 # is not installed, so no picture decoder is ever loaded (Telegram stickers have no pictures).
 # CMAKE_POLICY_VERSION_MINIMUM: CMake 4 (GitHub runners) refuses rlottie's old cmake_minimum_required

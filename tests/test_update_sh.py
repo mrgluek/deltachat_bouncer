@@ -93,9 +93,27 @@ class TestUpdateSh(unittest.TestCase):
         self.assert_rebuilt()
 
     def test_no_change_does_not_rebuild(self):
+        self.update()                     # records what is deployed
+        self.log.unlink()
         output = self.update()
         self.assertIn("Already on release v1.0.0", output)
         self.assertFalse(self.log.exists())
+
+    def test_a_failed_build_is_tried_again(self):
+        self.update()
+        self.log.unlink()
+        target = self.publish_release()
+        docker = self.root / "bin" / "docker"
+        works = docker.read_text()
+        docker.write_text(works + 'case "$1" in compose) exit 1;; esac\n')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.update()
+        self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), target)
+        self.log.unlink()
+        docker.write_text(works)
+        self.update()                     # the checkout is on the release already, the build is not
+        self.assert_rebuilt()
+        self.assertEqual((self.checkout / ".deployed").read_text().strip(), target)
 
     def test_force_rebuilds_unchanged_release(self):
         target = self.git(self.checkout, "rev-parse", "HEAD")

@@ -4,8 +4,9 @@ process, never inside the bot:
 
     python sticker_worker.py MODE KIND INPUT > OUTPUT
 
-MODE `anim` writes an animated WebP of at most MAX_BYTES, `still` writes the first frame as PNG (the
-fallback; the bot then makes its usual static sticker of it). Background removal is two runs: `frames`
+MODE `anim` writes an animated WebP of at most MAX_BYTES, `still` writes the first frame as raw RGBA (the
+fallback; the bot then makes its usual static sticker of it, without a decoder of its own on the file).
+Background removal is two runs: `frames`
 decodes the file into raw RGBA frames, `nobg` removes their background and writes the WebP. KIND is `tgs` (gzipped Lottie, rendered with
 rlottie), `video` (MP4/MOV, WebM/MKV, AVI, decoded with the ffmpeg binary of imageio-ffmpeg) or `gif` /
 `webp` (decoded with Pillow). The file is untrusted: before it is read, the process limits its memory and CPU
@@ -41,6 +42,8 @@ MAX_TGS_BYTES = 1024 * 1024             # a .tgs file (Telegram allows 64 KB)
 MAX_JSON_BYTES = 4 * 1024 * 1024        # a .tgs inflated
 MAX_SECONDS = 10.0                      # a longer GIF, WebP or video is cut, a longer Lottie is refused
 MAX_IMAGE_SIDE_PIXELS = 2560 * 2560     # one GIF / WebP frame
+MAX_STILL_PIXELS = 24_000_000           # ... of which only the first is read (the image limit of the bot)
+STILL_SIDE = 512
 MAX_VIDEO_PIXELS = 4096 * 4096          # one video frame
 MAX_SOURCE_FRAMES = 1000                # GIF / WebP frames read
 MAX_SOURCE_PIXELS = 400_000_000         # ... and frames x pixels of a frame
@@ -266,7 +269,7 @@ def render_tgs(src: str, max_bytes: int, still: bool):
             return Image.frombytes("RGBA", (w, h), buf, "raw", "BGRa")
 
         if still:
-            return frame(0, 512)
+            return frame(0, STILL_SIDE)
 
         def encode(rung):
             side, fps, q, aq = rung
@@ -363,12 +366,11 @@ def pack_frames(frames: list, durations: list) -> bytes:
     return head + struct.pack(f"<{len(durations)}I", *durations) + b"".join(f.tobytes() for f in frames)
 
 
-def unpack_frames(data: bytes) -> tuple:
+def unpack_frames(data: bytes, max_side: int = RUNGS[0][0]) -> tuple:
     """(frames, durations) of pack_frames. The data comes from the confined process: everything is checked."""
     from PIL import Image
     magic, w, h, count = _FRAMES_HEAD.unpack_from(data)
-    side = RUNGS[0][0]
-    if magic != FRAMES_MAGIC or not (0 < w <= side and 0 < h <= side and 0 < count <= NOBG_MAX_FRAMES):
+    if magic != FRAMES_MAGIC or not (0 < w <= max_side and 0 < h <= max_side and 0 < count <= NOBG_MAX_FRAMES):
         raise ValueError("bad frames")
     step, offset = w * h * 4, _FRAMES_HEAD.size + 4 * count
     if len(data) != offset + step * count:
@@ -418,8 +420,14 @@ def first_frame(kind: str, src: str):
     if kind == "tgs":
         return render_tgs(src, 0, still=True)
     if kind == "video":
-        return read_video(src, 512, 1, limit=1)[0][0]
-    raise ValueError("no still for this kind")      # GIF and WebP: the bot's static path reads them itself
+        return read_video(src, STILL_SIDE, 1, limit=1)[0][0]
+    from PIL import Image, ImageOps
+    Image.MAX_IMAGE_PIXELS = MAX_STILL_PIXELS
+    with Image.open(src, formats=("GIF", "WEBP")) as im:
+        if not 0 < im.size[0] * im.size[1] <= MAX_STILL_PIXELS:
+            raise ValueError("picture size out of range")
+        im.load()
+        return _scaled(ImageOps.exif_transpose(im).convert("RGBA"), STILL_SIDE)
 
 
 def confine(src: str) -> bool:
@@ -451,7 +459,7 @@ def main(argv: list) -> int:
             raise ValueError("input too large")
         trimmed = False
         if mode == "still":
-            first_frame(kind, src).save(out, "PNG")
+            out.write(pack_frames([first_frame(kind, src)], [100]))
         elif mode == "nobg":
             with open(src, "rb") as f:
                 out.write(cut_out(f.read(MAX_INPUT_BYTES + 1), MAX_BYTES))

@@ -86,6 +86,7 @@ class TestStickerCommands(unittest.TestCase):
         self.accid = 1
         state._chat_sticker_anti_spam.clear()
         state._chat_stickernobg_anti_spam.clear()
+        state._sender_pending.clear()
 
         self.temp_test_dir = tempfile.mkdtemp(prefix="dc_test_sticker_")
 

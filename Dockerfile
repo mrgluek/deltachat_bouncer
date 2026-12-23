@@ -11,6 +11,8 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y git libgomp1 && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+# importing rembg compiles pymatting's numba kernels; done here, the first /stickernobg of a new image does not
+RUN python -c "import rembg"
 # the library of the wheel and its copies give way to the one built above
 RUN rm -f /usr/local/lib/python3.11/site-packages/rlottie_python/librlottie.so*
 COPY --from=rlottie /out/ /usr/local/lib/python3.11/site-packages/rlottie_python/

@@ -9,6 +9,8 @@ cd "$(dirname "$0")"
 # A tag that was moved on the remote makes the fetch fail ("would clobber
 # existing tag"): released versions do not change, so check before deleting
 # the local tag.
+# .deployed holds the commit of the last build that succeeded: a failed build is
+# tried again by the next run, although the checkout is already on that commit.
 
 # The whole script is one function: bash reads a script while running it, and
 # the git reset below rewrites this file.
@@ -73,13 +75,14 @@ fi
 
 REMOTE=$(git rev-parse "$TARGET^{commit}")
 LOCAL=$(git rev-parse HEAD)
+DEPLOYED=$(cat .deployed 2>/dev/null || true)
 
 FORCE=false
 if [ "$1" = "-f" ] || [ "$1" = "--force" ]; then
     FORCE=true
 fi
 
-if [ "$LOCAL" != "$REMOTE" ] || [ "$FORCE" = true ]; then
+if [ "$LOCAL" != "$REMOTE" ] || [ "$DEPLOYED" != "$REMOTE" ] || [ "$FORCE" = true ]; then
     if [ "$FORCE" = true ]; then
         echo "🔄 Force update requested."
     fi
@@ -88,6 +91,7 @@ if [ "$LOCAL" != "$REMOTE" ] || [ "$FORCE" = true ]; then
         git reset --hard "$REMOTE"
     fi
     docker compose up -d --build
+    echo "$REMOTE" > .deployed
     docker image prune -f
     echo "✅ Operation completed: $(git describe --tags --always)."
 else

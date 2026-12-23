@@ -27,3 +27,5 @@ docker-compose.yml
 CHANGELOG.md
 README.md
 CONTEXT.md
+# update.sh: the commit of the last successful build
+.deployed

@@ -5,7 +5,9 @@ assumed exploitable, and the converter runs next to the bot's database and accou
 
 - `drop_root`: a root converter becomes nobody (no capabilities, cannot signal or trace the bot);
 - `restrict`: Landlock (read and execute the Python and system libraries, read the one work directory, write
-  only /dev/null, no TCP) and seccomp (no socket of any kind, no io_uring, no ptrace, no signals to others).
+  only /dev/null, no TCP) and seccomp (no socket of any kind, no io_uring, no ptrace, no signals to others,
+  no change of any process's priority or CPUs, no shared memory or queues that would outlive it, no way out of
+  its process group: the parent kills the group when the converter ends).
 
 The result leaves the process through its stdout, so it needs no writable directory. Both restrictions are
 inherited by ffmpeg. Only the standard library is used.
@@ -31,17 +33,28 @@ _ARCH = {
                             "rt_sigqueueinfo": 129, "tkill": 200, "tgkill": 234, "rt_tgsigqueueinfo": 297,
                             "prlimit64": 302, "process_vm_readv": 310, "process_vm_writev": 311,
                             "pidfd_send_signal": 424, "io_uring_setup": 425, "pidfd_open": 434, "pidfd_getfd": 438,
-                            "truncate": 76, "chmod": 90, "fchmod": 91, "fchmodat": 268, "fchmodat2": 452}),
+                            "truncate": 76, "chmod": 90, "fchmod": 91, "fchmodat": 268, "fchmodat2": 452,
+                            "shmget": 29, "semget": 64, "msgget": 68, "mq_open": 240, "memfd_create": 319,
+                            "setsid": 112, "setpgid": 109, "setpriority": 141, "sched_setscheduler": 144,
+                            "sched_setparam": 142, "sched_setattr": 314, "sched_setaffinity": 203, "ioprio_set": 251}),
     "aarch64": (0xC00000B7, {"ptrace": 117, "kill": 129, "tkill": 130, "tgkill": 131, "rt_sigqueueinfo": 138,
                              "socket": 198, "socketpair": 199, "connect": 203, "rt_tgsigqueueinfo": 240,
                              "prlimit64": 261, "process_vm_readv": 270, "process_vm_writev": 271,
                              "pidfd_send_signal": 424, "io_uring_setup": 425, "pidfd_open": 434, "pidfd_getfd": 438,
-                             "truncate": 45, "fchmod": 52, "fchmodat": 53, "fchmodat2": 452}),
+                             "truncate": 45, "fchmod": 52, "fchmodat": 53, "fchmodat2": 452,
+                             "shmget": 194, "semget": 190, "msgget": 186, "mq_open": 180, "memfd_create": 279,
+                             "setsid": 157, "setpgid": 154, "setpriority": 140, "sched_setscheduler": 119,
+                             "sched_setparam": 118, "sched_setattr": 274, "sched_setaffinity": 122, "ioprio_set": 30}),
 }
 _DENIED = ("socket", "socketpair", "connect", "io_uring_setup", "ptrace", "process_vm_readv", "process_vm_writev",
            "kill", "tkill", "rt_sigqueueinfo", "rt_tgsigqueueinfo", "pidfd_open", "pidfd_getfd", "pidfd_send_signal",
            # Landlock does not cover these: truncate() by path before kernel 6.2, changing modes on any
-           "truncate", "chmod", "fchmod", "fchmodat", "fchmodat2")
+           "truncate", "chmod", "fchmod", "fchmodat", "fchmodat2",
+           # memory that RLIMIT_AS does not count and that stays after the process
+           "shmget", "semget", "msgget", "mq_open", "memfd_create",
+           # leaving the process group the parent kills, and slowing down the bot
+           "setsid", "setpgid", "setpriority", "sched_setscheduler", "sched_setparam", "sched_setattr",
+           "sched_setaffinity", "ioprio_set")
 
 
 def drop_root() -> None:

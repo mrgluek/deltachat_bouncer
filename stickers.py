@@ -1,5 +1,6 @@
 """Sticker generation: WebP image optimization, the in-process/rembg-subprocess
 sticker converter, sticker delivery, and the /sticker + /stickernobg commands."""
+import hashlib
 import os
 import shutil
 import signal
@@ -19,29 +20,43 @@ import dc_helpers
 import state
 import sticker_worker
 
-ANIMATION_TGS_TIMEOUT = 20      # wall clock of one conversion, seconds (a real .tgs takes 1-2 s)
+ANIMATION_TGS_TIMEOUT = 10      # wall clock of one conversion, seconds (a real .tgs takes 1-2 s)
 ANIMATION_TIMEOUT = 30          # GIF, WebP, video (a 10 s 4K60 video takes 12 s on the server)
 ANIMATION_NOBG_TIMEOUT = 90
-ANIMATION_STILL_TIMEOUT = 15    # one frame, after the animation failed
+ANIMATION_STILL_TIMEOUT = 5     # one frame, after the animation failed
+TIMEOUT_MEMORY_SECONDS = 600    # a file that ran out of time is not tried again for this long
+TIMEOUT_MEMORY_SIZE = 256       # ... and this many such files are remembered
+STILL_SIDE = 512
 # what each converter mode may write, and how it must start
 _WORKER_OUTPUT = {
     "anim": (sticker_worker.MAX_BYTES, 8, b"WEBP"),
     "nobg": (sticker_worker.MAX_BYTES, 8, b"WEBP"),
-    "still": (4 * 1024 * 1024, 0, b"\x89PNG"),
+    "still": (STILL_SIDE * STILL_SIDE * 4 + 64, 0, sticker_worker.FRAMES_MAGIC),
     "frames": (sticker_worker.MAX_INPUT_BYTES, 0, sticker_worker.FRAMES_MAGIC),
 }
-STICKER_MAX_JOBS = 16           # sticker commands being worked on at once (each downloads its file)
+# Commands being worked on at once. Three separate queues, so that animations and background removal cannot
+# use up the places of plain /sticker; on top, one sender holds at most config.QUEUE_MAX_PER_SENDER jobs
+# and one animation.
+STICKER_MAX_JOBS = 16           # /sticker of a picture (and any job until its file is downloaded)
+NOBG_MAX_JOBS = 8               # /stickernobg of a picture: rembg runs one at a time
 ANIMATION_MAX_JOBS = 5          # one converting, four waiting; the next request is told to come back later
 
 _animation_slot = threading.Lock()          # one converter process at a time for the whole bot
 _animation_jobs = threading.BoundedSemaphore(ANIMATION_MAX_JOBS)
 _sticker_jobs = threading.BoundedSemaphore(STICKER_MAX_JOBS)
+_nobg_jobs = threading.BoundedSemaphore(NOBG_MAX_JOBS)
+_guard = threading.Lock()
+_animating: set[int] = set()                # senders with an animation waiting or converting
+_timed_out: dict[str, float] = {}           # sha256 of a file that ran out of time -> when
 
 NOTE_UNFIT = "⚠️ The animation does not fit into a 250 KB sticker, so this one is a still image."
 NOTE_FAILED = "⚠️ Could not convert the animation, so this one is a still image."
 NOTE_NO_SANDBOX = "⚠️ This server cannot convert animations safely (its kernel has no Landlock), so this one is a still image."
 ERROR_NO_SANDBOX = "This server cannot convert .tgs or video safely (its kernel has no Landlock)."
-NOTE_TRIMMED = f"ℹ️ Only the first {int(sticker_worker.MAX_SECONDS)} seconds of the animation are in the sticker."
+NOTE_TRIMMED = "ℹ️ Only the beginning of the animation is in the sticker."
+ERROR_UNSUPPORTED = "Unsupported, broken or too large animation or video file."
+ERROR_TOO_SLOW = "This animation takes too long to convert."
+ERROR_TOO_SLOW_AGAIN = "This file took too long to convert a moment ago; it is not tried again for 10 minutes."
 
 def _optimize_image_to_webp(src_path: str, dest_path: str, max_dim: int = 1600, quality: int = 80) -> bool:
     """Optimize image to WebP with dimension scaling. Returns True on success, False on failure."""
@@ -193,9 +208,44 @@ def _rembg_enabled() -> bool:
     return os.getenv("ENABLE_REMBG", "true").strip().lower() not in ("0", "false", "off", "no", "disabled")
 
 
+def _gif_is_animated(path: str, max_blocks: int = 400_000) -> bool:
+    """True for a GIF with a second picture, found by walking the blocks: no decoder runs on an untrusted file
+    in the bot. A file with more blocks than `max_blocks` counts as animated (the confined converter reads it)."""
+    with open(path, "rb") as f:
+        screen = f.read(13)
+        if len(screen) < 13:
+            return False
+        if screen[10] & 0x80:
+            f.seek(3 << ((screen[10] & 7) + 1), 1)
+        pictures = blocks = 0
+        while blocks < max_blocks:
+            kind = f.read(1)
+            if kind == b"!":                 # extension: label, then data sub-blocks
+                f.read(1)
+            elif kind == b",":               # picture: descriptor, colour table, LZW size, data sub-blocks
+                pictures += 1
+                if pictures > 1:
+                    return True
+                descriptor = f.read(9)
+                if len(descriptor) < 9:
+                    return False
+                if descriptor[8] & 0x80:
+                    f.seek(3 << ((descriptor[8] & 7) + 1), 1)
+                f.read(1)
+            else:
+                return False
+            while blocks < max_blocks:
+                blocks += 1
+                size = f.read(1)
+                if not size or size == b"\0":
+                    break
+                f.seek(size[0], 1)
+    return True
+
+
 def animation_kind(path: str) -> str:
     """"tgs", "video", "gif", "webp" for something that moves, "" for everything else (the static path).
-    Looks at the first bytes; only a GIF is opened, to tell a single picture from an animation."""
+    Looks at the first bytes; a GIF is also walked, to tell a single picture from an animation."""
     try:
         with open(path, "rb") as f:
             head = f.read(32)
@@ -204,9 +254,7 @@ def animation_kind(path: str) -> str:
         if head[:4] == b"RIFF" and head[8:16] == b"WEBPVP8X" and len(head) > 20 and head[20] & 0x02:
             return "webp"
         if head[:6] in (b"GIF87a", b"GIF89a"):
-            from PIL import Image
-            with Image.open(path) as img:
-                return "gif" if getattr(img, "is_animated", False) else ""
+            return "gif" if _gif_is_animated(path) else ""
         return "video" if sticker_worker.video_format(head) else ""
     except Exception as e:
         config.logger.debug(f"Sticker: cannot tell whether {path} is animated: {e}")
@@ -250,12 +298,14 @@ def _run_worker(mode: str, kind: str, src: str, dest: str) -> int:
         except subprocess.TimeoutExpired:
             code = -1
         finally:
+            # also after a normal end: whatever a hostile file left running (the sandbox keeps it in the group)
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)      # the converter and its ffmpeg
+            except (AttributeError, OSError):
+                pass
             if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)      # the converter and its ffmpeg
-                except (AttributeError, OSError):
-                    proc.kill()
-                proc.wait()
+                proc.kill()
+            proc.wait()
         if code in (0, sticker_worker.EXIT_TRIMMED):
             # what came out is as untrusted as what went in: bounded, and of the expected format
             limit, at, magic = _WORKER_OUTPUT[mode]
@@ -272,7 +322,56 @@ def _run_worker(mode: str, kind: str, src: str, dest: str) -> int:
         return code
 
 
-def _make_animated(kind: str, src: str, temp_dir: str, remove_bg: bool) -> tuple[str, str, str]:
+def _file_digest(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _remember_timeout(digest: str) -> None:
+    with _guard:
+        _timed_out.pop(digest, None)
+        _timed_out[digest] = time.monotonic()
+        while len(_timed_out) > TIMEOUT_MEMORY_SIZE:
+            del _timed_out[next(iter(_timed_out))]
+
+
+def _ran_out_of_time(digest: str) -> bool:
+    with _guard:
+        when = _timed_out.get(digest)
+        return when is not None and time.monotonic() - when < TIMEOUT_MEMORY_SECONDS
+
+
+def _static_sticker(src: str, temp_dir: str, remove_bg: bool) -> tuple[str, str]:
+    """(sticker file, error) of a still picture. The rembg lock is held for this one run only."""
+    dest = os.path.join(temp_dir, "sticker.webp")
+    if remove_bg:
+        with state._rembg_global_lock:
+            success, err_msg = convert_to_sticker_webp(src, dest, remove_bg=True)
+    else:
+        success, err_msg = convert_to_sticker_webp(src, dest, remove_bg=False)
+    return (dest, "") if success else ("", err_msg)
+
+
+def _confined_first_frame(kind: str, src: str, temp_dir: str) -> str:
+    """The first frame as a PNG written here from the raw pixels of the confined converter, or ""."""
+    raw = os.path.join(temp_dir, "frame.raw")
+    if _run_worker("still", kind, src, raw) != 0:
+        return ""
+    try:
+        with open(raw, "rb") as f:
+            frames, _durations = sticker_worker.unpack_frames(f.read(), max_side=STILL_SIDE)
+        still = os.path.join(temp_dir, "frame.png")
+        frames[0].save(still, "PNG")
+        return still
+    except Exception as e:
+        config.logger.warning(f"Sticker: bad first frame from the converter: {e}")
+        return ""
+
+
+def _make_animated(kind: str, src: str, temp_dir: str, remove_bg: bool, digest: str = "") -> tuple[str, str, str]:
     """(sticker file, note for the user, error). The animated sticker if it can be made, else the still one
     that /sticker would make of the first frame."""
     dest = os.path.join(temp_dir, "animated.webp")
@@ -280,64 +379,86 @@ def _make_animated(kind: str, src: str, temp_dir: str, remove_bg: bool) -> tuple
     if remove_bg and kind != "tgs":        # a .tgs is drawn on a transparent background already
         # the user's file is decoded in the confined process; rembg only sees the raw frames
         frames = os.path.join(temp_dir, "frames.raw")
-        code = _run_worker("frames", kind, src, frames)
+        code = read_code = _run_worker("frames", kind, src, frames)
         if code in (0, sticker_worker.EXIT_TRIMMED):
             trimmed = code
-            code = _run_worker("nobg", "frames", frames, dest)
+            with state._rembg_global_lock:
+                code = _run_worker("nobg", "frames", frames, dest)
             code = trimmed if code == 0 else code
     else:
-        code = _run_worker("anim", kind, src, dest)
+        code = read_code = _run_worker("anim", kind, src, dest)
     if code in (0, sticker_worker.EXIT_TRIMMED):
         config.logger.info(f"Sticker: animated {kind}, {os.path.getsize(dest) // 1024} KB "
                            f"in {time.monotonic() - started:.1f} s")
         return dest, NOTE_TRIMMED if code else "", ""
-    note = NOTE_UNFIT if code == sticker_worker.EXIT_UNFIT else NOTE_FAILED
-    still = src
+
+    # -1: our timeout; -SIGXCPU: the converter's CPU limit. Either way the file is too slow.
+    if digest and read_code in (-1, -getattr(signal, "SIGXCPU", 24)):
+        _remember_timeout(digest)
     if code == sticker_worker.EXIT_NOSANDBOX:
         if kind in ("tgs", "video"):
             return "", "", ERROR_NO_SANDBOX
-        note = NOTE_NO_SANDBOX
-    elif kind in ("tgs", "video"):
-        still = os.path.join(temp_dir, "frame.png")
-        if _run_worker("still", kind, src, still) != 0:
-            return "", "", "Unsupported, broken or too large animation or video file."
-    dest = os.path.join(temp_dir, "sticker.webp")
-    success, err_msg = convert_to_sticker_webp(still, dest, remove_bg=remove_bg)
-    return (dest, note, "") if success else ("", "", err_msg)
+        note, still = NOTE_NO_SANDBOX, src      # a picture, read by the bot as any other picture
+    else:
+        note = NOTE_UNFIT if code == sticker_worker.EXIT_UNFIT else NOTE_FAILED
+        # never the user's file in the bot after the converter failed on it: the frame comes from the converter
+        still = _confined_first_frame(kind, src, temp_dir)
+        if not still:
+            return "", "", ERROR_TOO_SLOW if read_code < 0 else ERROR_UNSUPPORTED
+    path, err_msg = _static_sticker(still, temp_dir, remove_bg)
+    return (path, note, "") if path else ("", "", err_msg)
 
 
-def _make_sticker(src: str, temp_dir: str, remove_bg: bool) -> tuple[str, str, str]:
+class _Place:
+    """One place in a bounded queue of jobs; leave() gives it back, once."""
+
+    def __init__(self, queue):
+        self._queue = queue
+
+    def leave(self) -> None:
+        queue, self._queue = self._queue, None
+        if queue:
+            queue.release()
+
+
+def _make_sticker(src: str, temp_dir: str, remove_bg: bool, sender=None, place=None) -> tuple[str, str, str]:
     """(sticker file, note for the user, error)."""
     kind = animation_kind(src) if animation_enabled() else ""
     if kind and remove_bg and not _rembg_enabled():
         kind = ""          # the static path says that background removal is off
 
     if not kind:
-        dest = os.path.join(temp_dir, "sticker.webp")
-        if remove_bg:
-            with state._rembg_global_lock:
-                success, err_msg = convert_to_sticker_webp(src, dest, remove_bg=True)
-        else:
-            success, err_msg = convert_to_sticker_webp(src, dest, remove_bg=False)
-        return (dest, "", "") if success else ("", "", err_msg)
+        path, err_msg = _static_sticker(src, temp_dir, remove_bg)
+        return path, "", err_msg
 
-    if not _animation_jobs.acquire(blocking=False):
-        return "", "", "Too many animated stickers are waiting already. Try again in a minute."
+    digest = _file_digest(src)
+    if _ran_out_of_time(digest):
+        return "", "", ERROR_TOO_SLOW_AGAIN
+    with _guard:
+        if sender is not None and sender in _animating:
+            return "", "", "You already have an animated sticker being made, please wait for it."
+        if not _animation_jobs.acquire(blocking=False):
+            return "", "", "Too many animated stickers are waiting already. Try again in a minute."
+        if sender is not None:
+            _animating.add(sender)
     try:
+        if place:
+            place.leave()      # from here on this job counts as an animation, not as a picture sticker
         with _animation_slot:
-            if remove_bg:
-                with state._rembg_global_lock:
-                    return _make_animated(kind, src, temp_dir, True)
-            return _make_animated(kind, src, temp_dir, False)
+            if _ran_out_of_time(digest):       # the same file was ahead of this job
+                return "", "", ERROR_TOO_SLOW_AGAIN
+            return _make_animated(kind, src, temp_dir, remove_bg, digest)
     finally:
+        with _guard:
+            _animating.discard(sender)
         _animation_jobs.release()
 
 
-def _bg_sticker_worker(bot, accid, chat_id, msg_id, file_info, remove_bg):
+def _bg_sticker_worker(bot, accid, chat_id, msg_id, file_info, remove_bg, sender=None, place=None):
     """Background worker for sticker creation."""
     temp_dir = tempfile.mkdtemp(prefix="dc_sticker_")
     try:
-        sticker_path, note, err_msg = _make_sticker(file_info["path"], temp_dir, remove_bg)
+        sticker_path, note, err_msg = _make_sticker(file_info["path"], temp_dir, remove_bg, sender, place)
         if not sticker_path:
             dc_helpers._react(bot, accid, msg_id, "❌")
             dc_helpers._send(bot, accid, chat_id, f"❌ {err_msg}", reply_to_id=msg_id)
@@ -386,16 +507,25 @@ def handle_sticker_command(bot, accid, event, remove_bg: bool = False, skip_cool
         _send_usage(bot, accid, msg)
         return
 
-    if not _sticker_jobs.acquire(blocking=False):
+    if not dc_helpers.acquire_sender_slot("sticker", msg.from_id):
+        dc_helpers._send(bot, accid, msg.chat_id, "⏳ You already have stickers being made, please wait for them.",
+                         reply_to_id=msg.id)
+        return
+    queue = _nobg_jobs if remove_bg else _sticker_jobs
+    if not queue.acquire(blocking=False):
+        dc_helpers.release_sender_slot("sticker", msg.from_id)
         dc_helpers._send(bot, accid, msg.chat_id, "❌ Too many stickers are being made. Try again in a minute.",
                          reply_to_id=msg.id)
         return
 
     # Downloading and converting run in the background: other chats are not held up
+    place = _Place(queue)
     try:
-        threading.Thread(target=_sticker_job, args=(bot, accid, msg, quote_msg_id, remove_bg), daemon=True).start()
+        threading.Thread(target=_sticker_job, args=(bot, accid, msg, quote_msg_id, remove_bg, place),
+                         daemon=True).start()
     except BaseException:
-        _sticker_jobs.release()
+        place.leave()
+        dc_helpers.release_sender_slot("sticker", msg.from_id)
         raise
 
 
@@ -419,7 +549,7 @@ def _send_usage(bot, accid, msg):
     dc_helpers._send(bot, accid, msg.chat_id, usage, reply_to_id=msg.id)
 
 
-def _sticker_job(bot, accid, msg, quote_msg_id, remove_bg):
+def _sticker_job(bot, accid, msg, quote_msg_id, remove_bg, place):
     """Fetches the file of a /sticker command (its own, else the quoted message's) and makes the sticker."""
     try:
         # 1. The message itself has an attached file (e.g. image sent with caption /sticker)
@@ -439,11 +569,12 @@ def _sticker_job(bot, accid, msg, quote_msg_id, remove_bg):
             dc_helpers._send(bot, accid, msg.chat_id, "❌ File is too large (maximum 25 MB).", reply_to_id=msg.id)
         else:
             dc_helpers._react(bot, accid, msg.id, "⏳")
-            _bg_sticker_worker(bot, accid, msg.chat_id, msg.id, file_info, remove_bg)
+            _bg_sticker_worker(bot, accid, msg.chat_id, msg.id, file_info, remove_bg, msg.from_id, place)
     except Exception as e:
         config.logger.error(f"Error in _sticker_job: {e}", exc_info=True)
     finally:
-        _sticker_jobs.release()
+        place.leave()
+        dc_helpers.release_sender_slot("sticker", msg.from_id)
 
 
 @config.dc_cli.on(events.NewMessage(command="/sticker"))

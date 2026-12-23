@@ -179,7 +179,7 @@ MAX_QUEUED_CMCALL = int(os.environ.get("MAX_QUEUED_CMCALL", "5"))
 # /ip lookups (ipinfo.io + RIPEstat): one global queue, one lookup per 15 s
 IP_LOOKUP_INTERVAL_SECONDS = 15.0
 IP_LOOKUP_CACHE_SECONDS = 3600   # same IP / prefix / AS is answered from cache for an hour
-QUEUE_MAX_PER_SENDER = int(os.environ.get("QUEUE_MAX_PER_SENDER", "2"))  # /ip, /dns, /whois: jobs one sender may have waiting or running
+QUEUE_MAX_PER_SENDER = int(os.environ.get("QUEUE_MAX_PER_SENDER", "2"))  # /ip, /dns, /whois, /sticker: jobs one sender may have waiting or running
 IP_LOOKUP_MAX_QUEUE = 5          # more waiting lookups are refused instead of queued
 # Censys host lookups (CENSYS_API_TOKEN): a free account has 100 credits per 30 days,
 # 1 credit per lookup, shared with the web UI - the bot makes at most this many in 30 days.
