@@ -36,6 +36,28 @@ def lower_priority() -> str:
         return "normal"
 
 
+def rembg_session():
+    """A rembg session with ONNX Runtime set up not to keep a large memory arena."""
+    import onnxruntime as ort
+    import rembg
+
+    opts = ort.SessionOptions()
+    opts.enable_cpu_mem_arena = False
+    opts.enable_mem_pattern = False
+    opts.intra_op_num_threads = 2
+    opts.inter_op_num_threads = 1
+
+    model_name = os.getenv("REMBG_MODEL", "u2netp").strip() or "u2netp"
+    u2net_dir = os.getenv("U2NET_HOME") or os.getenv("REMBG_HOME")
+    if u2net_dir:
+        try:
+            os.makedirs(u2net_dir, exist_ok=True)
+        except Exception:
+            pass
+
+    return rembg.new_session(model_name, sess_opts=opts)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Delta Chat Sticker Generator")
     parser.add_argument("src", help="Path to input image file")
@@ -86,28 +108,13 @@ def main():
                     sys.exit(4)
 
                 try:
-                    import onnxruntime as ort
+                    import onnxruntime  # noqa: F401
                     import rembg
                 except ImportError:
                     sys.stderr.write("Background removal requires the 'rembg' package. Use /sticker to create a sticker with the background preserved.\n")
                     sys.exit(5)
 
-                # Configure ONNX Runtime to avoid persistent memory arena bloat
-                opts = ort.SessionOptions()
-                opts.enable_cpu_mem_arena = False
-                opts.enable_mem_pattern = False
-                opts.intra_op_num_threads = 2
-                opts.inter_op_num_threads = 1
-
-                model_name = os.getenv("REMBG_MODEL", "u2netp").strip() or "u2netp"
-                u2net_dir = os.getenv("U2NET_HOME") or os.getenv("REMBG_HOME")
-                if u2net_dir:
-                    try:
-                        os.makedirs(u2net_dir, exist_ok=True)
-                    except Exception:
-                        pass
-
-                session = rembg.new_session(model_name, sess_opts=opts)
+                session = rembg_session()
                 if img.mode not in ("RGB", "RGBA"):
                     img = img.convert("RGBA")
                 img = rembg.remove(img, session=session)
