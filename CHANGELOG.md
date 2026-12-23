@@ -2,6 +2,38 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.60.0] - 2026-12-23
+
+### Added
+- **`/sticker` and `/stickernobg` make animated stickers.** A GIF, video (MP4, MOV, WebM, MKV, AVI), animated WebP or `.tgs`, as the command's attachment or as the message it replies to, becomes an animated WebP of at most 250 KB sent with viewtype Sticker. Up to 10 seconds are used (the bot says when it cuts). If the animation does not fit or cannot be converted, the still sticker of the first frame goes out with a note. `.tgs` and video were refused before; GIF and WebP gave the first frame. Still images are handled as before.
+- Checked on a real chatmail relay with core 2.71.0 (`tests/e2e_sticker_anim.py`): the user receives a Sticker that is byte for byte the animated WebP the bot sent, also from an opaque video; core does not recode that viewtype. Replying `/sticker` to a `.tgs` works in a private chat and in a group. A sticker over 140 KB arrives through core's pre-message, so a recipient who limits automatic downloads has to tap to load it (as with any attachment of that size).
+- Dependencies: `rlottie-python==1.3.8` (LGPL-2.1; rlottie is MIT) and `imageio-ffmpeg==0.8.2` (BSD-2 wrapper with an ffmpeg 9.0 binary, GPL-3, run as a separate program). The Docker image builds rlottie from a pinned upstream commit (`build_rlottie.sh`, the same as in the TG Bridge) instead of the older library in the wheel; one upstream limit is raised because it dropped layers of real Telegram stickers. Image: 1040 -> 1174 MB unpacked (+134 MB).
+- `STICKER_ANIMATION=0` switches animation off.
+
+### Security
+- `/sticker` is open to everyone, so the converter (`sticker_worker.py`) assumes its libraries can be exploited. It runs in its own process with an almost empty environment and, before it reads the file, drops to nobody and confines itself (`sticker_sandbox.py`: Landlock, seccomp): no sockets, no access to the bot's data, no writable directory, no signals to other processes. Without Landlock it converts nothing. Its output is read from stdout, bounded and checked. Memory 512 MB, CPU 30 s, wall clock 20 s for `.tgs` and 30 s for the rest; `.tgs` is inflated to 4 MB at most, rlottie gets the re-serialised JSON that was checked (a repeated key cannot hide an image asset), ffmpeg reads local files only, in three containers, with a short list of decoders.
+- `/stickernobg` on an animation decodes the file in the confined process and gives rembg only the raw frames.
+
+### Changed
+- The attachment of a `/sticker` command is now downloaded in the background thread, so a slow download no longer holds up other chats. At most 16 sticker commands are worked on at once, and attachments over 25 MB are not downloaded.
+
+### Load
+- What runs how often: only a user's `/sticker` command, no timer, no database or config read per frame. An animated input costs one converter process (two for `/stickernobg`), one at a time for the whole bot, at most 5 jobs running or waiting; the next one is told to try again. The 5 s / 15 s cooldown per chat is unchanged. Still images take the same path as before.
+- Measured on the production server (de2, x86_64, EPYC 7742) in the image built there, `--cpus 2 --memory 2g`:
+
+  | Input | Wall | CPU | Peak RSS |
+  |---|---|---|---|
+  | GIF / animated WebP, 30 frames | 0.5 s | 0.5 s | 38 MB |
+  | MP4 720p 3 s / WebM | 1.3 / 0.3-0.7 s | 1.5 / 0.3-0.8 s | 63 MB |
+  | `.tgs`, six real Telegram animations | 1.3-1.9 s | 1.2-1.9 s | 75 MB |
+  | MP4 720p 10 s, noisy, 22 MB | 5.1 s | 5.7 s | 111 MB |
+  | MP4 4K60 10 s (worst video) | 12 s | 14 s | 142 MB |
+  | GIF 2500x2500, many frames (worst GIF) | 12 s | 12 s | 136 MB |
+  | `/stickernobg`: GIF, WebP or MP4 of 3 s | 9-15 s | 16-28 s | 550 MB |
+  | `/stickernobg`: 10 s video / 4K60 video | 23 / 30 s | 40 / 48 s | 560 MB |
+
+  The first `/stickernobg` animation in a new container took 65 s (model download and compile).
+
 ## [2.59.4] - 2026-12-18
 
 ### Changed

@@ -2,13 +2,14 @@
 sticker converter, sticker delivery, and the /sticker + /stickernobg commands."""
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 
-from image_limits import open_image
+from image_limits import MAX_IMAGE_BYTES, open_image
 
 from deltachat2 import events, MsgData
 
@@ -16,6 +17,31 @@ import config
 import database
 import dc_helpers
 import state
+import sticker_worker
+
+ANIMATION_TGS_TIMEOUT = 20      # wall clock of one conversion, seconds (a real .tgs takes 1-2 s)
+ANIMATION_TIMEOUT = 30          # GIF, WebP, video (a 10 s 4K60 video takes 12 s on the server)
+ANIMATION_NOBG_TIMEOUT = 90
+ANIMATION_STILL_TIMEOUT = 15    # one frame, after the animation failed
+# what each converter mode may write, and how it must start
+_WORKER_OUTPUT = {
+    "anim": (sticker_worker.MAX_BYTES, 8, b"WEBP"),
+    "nobg": (sticker_worker.MAX_BYTES, 8, b"WEBP"),
+    "still": (4 * 1024 * 1024, 0, b"\x89PNG"),
+    "frames": (sticker_worker.MAX_INPUT_BYTES, 0, sticker_worker.FRAMES_MAGIC),
+}
+STICKER_MAX_JOBS = 16           # sticker commands being worked on at once (each downloads its file)
+ANIMATION_MAX_JOBS = 5          # one converting, four waiting; the next request is told to come back later
+
+_animation_slot = threading.Lock()          # one converter process at a time for the whole bot
+_animation_jobs = threading.BoundedSemaphore(ANIMATION_MAX_JOBS)
+_sticker_jobs = threading.BoundedSemaphore(STICKER_MAX_JOBS)
+
+NOTE_UNFIT = "⚠️ The animation does not fit into a 250 KB sticker, so this one is a still image."
+NOTE_FAILED = "⚠️ Could not convert the animation, so this one is a still image."
+NOTE_NO_SANDBOX = "⚠️ This server cannot convert animations safely (its kernel has no Landlock), so this one is a still image."
+ERROR_NO_SANDBOX = "This server cannot convert .tgs or video safely (its kernel has no Landlock)."
+NOTE_TRIMMED = f"ℹ️ Only the first {int(sticker_worker.MAX_SECONDS)} seconds of the animation are in the sticker."
 
 def _optimize_image_to_webp(src_path: str, dest_path: str, max_dim: int = 1600, quality: int = 80) -> bool:
     """Optimize image to WebP with dimension scaling. Returns True on success, False on failure."""
@@ -159,23 +185,167 @@ def _send_sticker(bot, accid, chat_id, sticker_path, reply_to_id=None):
     return dc_helpers.outbox.submit(job, label=f"sticker to chat {chat_id}").result()
 
 
+def animation_enabled() -> bool:
+    return os.getenv("STICKER_ANIMATION", "1").strip().lower() not in ("0", "false", "off", "no", "disabled")
+
+
+def _rembg_enabled() -> bool:
+    return os.getenv("ENABLE_REMBG", "true").strip().lower() not in ("0", "false", "off", "no", "disabled")
+
+
+def animation_kind(path: str) -> str:
+    """"tgs", "video", "gif", "webp" for something that moves, "" for everything else (the static path).
+    Looks at the first bytes; only a GIF is opened, to tell a single picture from an animation."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(32)
+        if head[:2] == b"\x1f\x8b":
+            return "tgs"
+        if head[:4] == b"RIFF" and head[8:16] == b"WEBPVP8X" and len(head) > 20 and head[20] & 0x02:
+            return "webp"
+        if head[:6] in (b"GIF87a", b"GIF89a"):
+            from PIL import Image
+            with Image.open(path) as img:
+                return "gif" if getattr(img, "is_animated", False) else ""
+        return "video" if sticker_worker.video_format(head) else ""
+    except Exception as e:
+        config.logger.debug(f"Sticker: cannot tell whether {path} is animated: {e}")
+        return ""
+
+
+def _child_env(tmp: str) -> dict:
+    """The converter gets no token, no database path, nothing else of the bot's environment."""
+    env = {"TMPDIR": tmp, "HOME": tmp, "LANG": "C.UTF-8", "MALLOC_ARENA_MAX": "2"}
+    for name in ("PATH", "SYSTEMROOT", "IMAGEIO_FFMPEG_EXE", "U2NET_HOME", "REMBG_HOME",
+                 "REMBG_MODEL", "REMBG_PRIORITY"):
+        if os.environ.get(name):
+            env[name] = os.environ[name]
+    # without it rembg would look for its model in the temporary HOME and download it every time
+    if "U2NET_HOME" not in env:
+        env["U2NET_HOME"] = os.path.expanduser("~/.u2net")
+    return env
+
+
+def _run_worker(mode: str, kind: str, src: str, dest: str) -> int:
+    """Runs sticker_worker.py on a private copy of `src`; `dest` is written here, from the converter's stdout,
+    after a status of 0 or EXIT_TRIMMED. -1 after a timeout."""
+    with tempfile.TemporaryDirectory(prefix="dc_convert_") as work, \
+            tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        # the converter drops root and may only read this directory
+        copy = os.path.join(work, "in")
+        shutil.copyfile(src, copy)
+        os.chmod(work, 0o755)
+        os.chmod(copy, 0o644)
+        cmd = [sys.executable, "-B", sticker_worker.__file__, mode, kind, copy]
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=err, cwd=work,
+                                env=_child_env(work), start_new_session=True)
+        if mode == "still":
+            timeout = ANIMATION_STILL_TIMEOUT
+        elif mode == "nobg":
+            timeout = ANIMATION_NOBG_TIMEOUT
+        else:
+            timeout = ANIMATION_TGS_TIMEOUT if kind == "tgs" else ANIMATION_TIMEOUT
+        try:
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            code = -1
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)      # the converter and its ffmpeg
+                except (AttributeError, OSError):
+                    proc.kill()
+                proc.wait()
+        if code in (0, sticker_worker.EXIT_TRIMMED):
+            # what came out is as untrusted as what went in: bounded, and of the expected format
+            limit, at, magic = _WORKER_OUTPUT[mode]
+            out.seek(0)
+            data = out.read(limit + 1)
+            if data[at:at + len(magic)] == magic and len(data) <= limit:
+                with open(dest, "wb") as f:
+                    f.write(data)
+                return code
+            code = sticker_worker.EXIT_BAD
+        err.seek(0)
+        config.logger.info(f"Sticker converter ({mode} {kind}) ended with {code}: "
+                           f"{err.read(4000).decode('utf-8', 'replace').strip()[-200:]}")
+        return code
+
+
+def _make_animated(kind: str, src: str, temp_dir: str, remove_bg: bool) -> tuple[str, str, str]:
+    """(sticker file, note for the user, error). The animated sticker if it can be made, else the still one
+    that /sticker would make of the first frame."""
+    dest = os.path.join(temp_dir, "animated.webp")
+    started = time.monotonic()
+    if remove_bg and kind != "tgs":        # a .tgs is drawn on a transparent background already
+        # the user's file is decoded in the confined process; rembg only sees the raw frames
+        frames = os.path.join(temp_dir, "frames.raw")
+        code = _run_worker("frames", kind, src, frames)
+        if code in (0, sticker_worker.EXIT_TRIMMED):
+            trimmed = code
+            code = _run_worker("nobg", "frames", frames, dest)
+            code = trimmed if code == 0 else code
+    else:
+        code = _run_worker("anim", kind, src, dest)
+    if code in (0, sticker_worker.EXIT_TRIMMED):
+        config.logger.info(f"Sticker: animated {kind}, {os.path.getsize(dest) // 1024} KB "
+                           f"in {time.monotonic() - started:.1f} s")
+        return dest, NOTE_TRIMMED if code else "", ""
+    note = NOTE_UNFIT if code == sticker_worker.EXIT_UNFIT else NOTE_FAILED
+    still = src
+    if code == sticker_worker.EXIT_NOSANDBOX:
+        if kind in ("tgs", "video"):
+            return "", "", ERROR_NO_SANDBOX
+        note = NOTE_NO_SANDBOX
+    elif kind in ("tgs", "video"):
+        still = os.path.join(temp_dir, "frame.png")
+        if _run_worker("still", kind, src, still) != 0:
+            return "", "", "Unsupported, broken or too large animation or video file."
+    dest = os.path.join(temp_dir, "sticker.webp")
+    success, err_msg = convert_to_sticker_webp(still, dest, remove_bg=remove_bg)
+    return (dest, note, "") if success else ("", "", err_msg)
+
+
+def _make_sticker(src: str, temp_dir: str, remove_bg: bool) -> tuple[str, str, str]:
+    """(sticker file, note for the user, error)."""
+    kind = animation_kind(src) if animation_enabled() else ""
+    if kind and remove_bg and not _rembg_enabled():
+        kind = ""          # the static path says that background removal is off
+
+    if not kind:
+        dest = os.path.join(temp_dir, "sticker.webp")
+        if remove_bg:
+            with state._rembg_global_lock:
+                success, err_msg = convert_to_sticker_webp(src, dest, remove_bg=True)
+        else:
+            success, err_msg = convert_to_sticker_webp(src, dest, remove_bg=False)
+        return (dest, "", "") if success else ("", "", err_msg)
+
+    if not _animation_jobs.acquire(blocking=False):
+        return "", "", "Too many animated stickers are waiting already. Try again in a minute."
+    try:
+        with _animation_slot:
+            if remove_bg:
+                with state._rembg_global_lock:
+                    return _make_animated(kind, src, temp_dir, True)
+            return _make_animated(kind, src, temp_dir, False)
+    finally:
+        _animation_jobs.release()
+
+
 def _bg_sticker_worker(bot, accid, chat_id, msg_id, file_info, remove_bg):
     """Background worker for sticker creation."""
     temp_dir = tempfile.mkdtemp(prefix="dc_sticker_")
     try:
-        src_path = file_info["path"]
-        dest_path = os.path.join(temp_dir, "sticker.webp")
-        if remove_bg:
-            with state._rembg_global_lock:
-                success, err_msg = convert_to_sticker_webp(src_path, dest_path, remove_bg=True)
-        else:
-            success, err_msg = convert_to_sticker_webp(src_path, dest_path, remove_bg=False)
-        if not success:
+        sticker_path, note, err_msg = _make_sticker(file_info["path"], temp_dir, remove_bg)
+        if not sticker_path:
             dc_helpers._react(bot, accid, msg_id, "❌")
             dc_helpers._send(bot, accid, chat_id, f"❌ {err_msg}", reply_to_id=msg_id)
             return
 
-        _send_sticker(bot, accid, chat_id, dest_path, reply_to_id=msg_id)
+        _send_sticker(bot, accid, chat_id, sticker_path, reply_to_id=msg_id)
+        if note:
+            dc_helpers._send(bot, accid, chat_id, note, reply_to_id=msg_id)
         dc_helpers._react(bot, accid, msg_id, "☑️")
     except Exception as e:
         config.logger.error(f"Error in _bg_sticker_worker: {e}", exc_info=True)
@@ -207,38 +377,73 @@ def handle_sticker_command(bot, accid, event, remove_bg: bool = False, skip_cool
 
     anti_spam_dict[msg.chat_id] = now
 
-    # 1. Check if message itself has an attached file (e.g. image sent with caption /sticker)
-    file_info = dc_helpers._get_msg_file_info(bot, accid, msg)
+    quote = getattr(msg, "quote", None)
+    quote_msg_id = None
+    if isinstance(quote, dict):
+        quote_msg_id = quote.get("message_id") or quote.get("messageId")
 
-    # 2. Check if this is a reply to another message with an image
-    if not file_info and hasattr(msg, "quote") and msg.quote and isinstance(msg.quote, dict):
-        quote_msg_id = msg.quote.get("message_id") or msg.quote.get("messageId")
-        if quote_msg_id:
+    if not quote_msg_id and not _has_attachment(msg):
+        _send_usage(bot, accid, msg)
+        return
+
+    if not _sticker_jobs.acquire(blocking=False):
+        dc_helpers._send(bot, accid, msg.chat_id, "❌ Too many stickers are being made. Try again in a minute.",
+                         reply_to_id=msg.id)
+        return
+
+    # Downloading and converting run in the background: other chats are not held up
+    try:
+        threading.Thread(target=_sticker_job, args=(bot, accid, msg, quote_msg_id, remove_bg), daemon=True).start()
+    except BaseException:
+        _sticker_jobs.release()
+        raise
+
+
+def _has_attachment(msg) -> bool:
+    file_bytes = getattr(msg, "file_bytes", None)
+    return (isinstance(getattr(msg, "file", None), str) or isinstance(getattr(msg, "file_name", None), str)
+            or (isinstance(file_bytes, int) and file_bytes > 0)
+            # a large file that has not been downloaded yet
+            or str(getattr(msg, "download_state", "")).lower() in ("available", "inprogress"))
+
+
+def _send_usage(bot, accid, msg):
+    usage = (
+        "ℹ️ **Sticker Generator Usage**:\n"
+        "• Reply to an image, GIF, video or .tgs with `/sticker` or `/stickernobg`\n"
+        "• Or send one with `/sticker` or `/stickernobg` in the caption\n\n"
+        "Commands:\n"
+        "• `/sticker` — Convert to a sticker (preserves original image/background); animations stay animated\n"
+        "• `/stickernobg` — Convert to a sticker with background removed"
+    )
+    dc_helpers._send(bot, accid, msg.chat_id, usage, reply_to_id=msg.id)
+
+
+def _sticker_job(bot, accid, msg, quote_msg_id, remove_bg):
+    """Fetches the file of a /sticker command (its own, else the quoted message's) and makes the sticker."""
+    try:
+        # 1. The message itself has an attached file (e.g. image sent with caption /sticker)
+        file_info = dc_helpers._get_msg_file_info(bot, accid, msg, max_bytes=MAX_IMAGE_BYTES)
+
+        # 2. A reply to another message with a file
+        if not file_info and quote_msg_id:
             try:
                 quoted_msg = bot.rpc.get_message(accid, quote_msg_id)
-                file_info = dc_helpers._get_msg_file_info(bot, accid, quoted_msg)
+                file_info = dc_helpers._get_msg_file_info(bot, accid, quoted_msg, max_bytes=MAX_IMAGE_BYTES)
             except Exception as e:
                 config.logger.warning(f"Failed to fetch quoted message for sticker: {e}")
 
-    if not file_info:
-        usage = (
-            "ℹ️ **Sticker Generator Usage**:\n"
-            "• Reply to any image with `/sticker` or `/stickernobg`\n"
-            "• Or send an image with `/sticker` or `/stickernobg` in the caption\n\n"
-            "Commands:\n"
-            "• `/sticker` — Convert image to a sticker (preserves original image/background)\n"
-            "• `/stickernobg` — Convert image to a sticker with background removed"
-        )
-        dc_helpers._send(bot, accid, msg.chat_id, usage, reply_to_id=msg.id)
-        return
-
-    dc_helpers._react(bot, accid, msg.id, "⏳")
-
-    threading.Thread(
-        target=_bg_sticker_worker,
-        args=(bot, accid, msg.chat_id, msg.id, file_info, remove_bg),
-        daemon=True,
-    ).start()
+        if not file_info:
+            _send_usage(bot, accid, msg)
+        elif file_info.get("skipped"):
+            dc_helpers._send(bot, accid, msg.chat_id, "❌ File is too large (maximum 25 MB).", reply_to_id=msg.id)
+        else:
+            dc_helpers._react(bot, accid, msg.id, "⏳")
+            _bg_sticker_worker(bot, accid, msg.chat_id, msg.id, file_info, remove_bg)
+    except Exception as e:
+        config.logger.error(f"Error in _sticker_job: {e}", exc_info=True)
+    finally:
+        _sticker_jobs.release()
 
 
 @config.dc_cli.on(events.NewMessage(command="/sticker"))

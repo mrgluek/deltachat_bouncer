@@ -122,6 +122,7 @@ services:
       - ENABLE_REMBG
       - REMBG_MODEL
       - REMBG_PRIORITY
+      - STICKER_ANIMATION
     deploy:
       resources:
         limits:

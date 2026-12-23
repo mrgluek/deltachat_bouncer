@@ -11,10 +11,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Read by the code but intentionally not passed through compose (name -> reason).
 NOT_PASSED = {
     "BOUNCER_HEAVY_INLINE": "test hook: runs heavy commands in the calling thread",
+    "IMAGEIO_FFMPEG_EXE": "imageio-ffmpeg's own override, the bundled binary is used",
 }
 # Read by the code but intentionally not in .env.example (name -> reason).
 NOT_DOCUMENTED = {
     "BOUNCER_HEAVY_INLINE": "test hook, not a setting",
+    "IMAGEIO_FFMPEG_EXE": "imageio-ffmpeg's own override, not a setting of the bot",
     "DC_DB_DIR": "set by the Dockerfile and compose to /app/data",
     "DB_PATH": "set by the Dockerfile and compose to /app/data/bouncer.db",
     "PORT": "fixed to 8080 by compose, which also publishes that port",
