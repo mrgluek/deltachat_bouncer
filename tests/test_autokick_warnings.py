@@ -40,6 +40,11 @@ class TestAutokickWarnings(unittest.TestCase):
         self.clock.start()
         self.addCleanup(self.clock.stop)
         database.set_chat_monitored_since(100, self.now - 100 * 86400)
+        # long-standing members: known for 200 days, the core has no add time for them
+        database.ensure_contacts_first_seen_batch([10, 11], self.now - 200 * 86400)
+        core_times = patch.object(dc_helpers, "get_member_add_times", return_value={})
+        core_times.start()
+        self.addCleanup(core_times.stop)
         self.bot = MagicMock()
         self.bot.rpc.get_chat_contacts.return_value = [1, 10, 11]
         self.bot.rpc.get_basic_chat_info.return_value = {"name": "Test Group"}

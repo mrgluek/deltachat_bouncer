@@ -494,6 +494,16 @@ def init_db():
             )
         ''')
 
+        # When a contact was added to a group, as told by the "member added" message
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS chat_member_added (
+                chat_id INTEGER,
+                contact_id INTEGER,
+                added_at REAL,
+                PRIMARY KEY (chat_id, contact_id)
+            )
+        ''')
+
         # CMPing monitoring: tracked server domains
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS cmping_monitors (
@@ -958,6 +968,15 @@ def clear_autokick_warning(chat_id: int, contact_id: int):
         cursor.execute("DELETE FROM autokick_warnings WHERE chat_id = ? AND contact_id = ?", (chat_id, contact_id))
 
 
+def clear_autokick_warnings_many(chat_id: int, contact_ids):
+    """Clear the warnings of several contacts in one chat, in one transaction."""
+    rows = [(chat_id, cid) for cid in contact_ids]
+    if not rows:
+        return
+    with _writer_transaction() as conn:
+        conn.executemany("DELETE FROM autokick_warnings WHERE chat_id = ? AND contact_id = ?", rows)
+
+
 def clear_chat_autokick_warnings(chat_id: int):
     """Clear all autokick warnings for a chat."""
     with _writer_transaction() as conn:
@@ -1156,6 +1175,37 @@ def ensure_contacts_first_seen_batch(contact_ids: list[int], timestamp: float):
             "INSERT OR IGNORE INTO contact_first_seen (contact_id, first_seen_at) VALUES (?, ?)",
             rows
         )
+
+
+def record_member_added(chat_id: int, contact_id: int, timestamp: float):
+    """A contact was added to a group: remember when (the latest addition wins) and, if the contact
+    is new to the bot, its first-seen time."""
+    with _writer_transaction() as conn:
+        cursor = conn.cursor()
+        cursor.execute("INSERT OR IGNORE INTO contact_first_seen (contact_id, first_seen_at) VALUES (?, ?)",
+                       (contact_id, timestamp))
+        cursor.execute("INSERT OR REPLACE INTO chat_member_added (chat_id, contact_id, added_at) VALUES (?, ?, ?)",
+                       (chat_id, contact_id, timestamp))
+
+
+def get_member_since(chat_id: int, contact_ids, now: float) -> dict:
+    """{contact_id: the later of first-seen and the recorded addition to this group} for every id.
+    Contacts without a first-seen time get `now`, stored before the result is returned. One read
+    connection and at most one write transaction, however many ids."""
+    ids = list(dict.fromkeys(contact_ids))
+    first_seen, added = {}, {}
+    with _reader_connection() as conn:
+        cursor = conn.cursor()
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            cursor.execute(
+                f"SELECT contact_id, first_seen_at FROM contact_first_seen WHERE contact_id IN ({','.join('?' * len(chunk))})",
+                chunk)
+            first_seen.update(cursor.fetchall())
+        cursor.execute("SELECT contact_id, added_at FROM chat_member_added WHERE chat_id = ?", (chat_id,))
+        added.update(cursor.fetchall())
+    ensure_contacts_first_seen_batch([cid for cid in ids if first_seen.get(cid) is None], now)
+    return {cid: max(first_seen.get(cid) or now, added.get(cid) or 0) for cid in ids}
 
 
 def increment_transport_sent(addr: str):

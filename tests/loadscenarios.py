@@ -6,6 +6,7 @@ Setup is not measured. Nothing here touches the network or a real core.
 """
 import asyncio
 import contextlib
+import os
 import time
 from unittest.mock import patch
 
@@ -23,6 +24,8 @@ def world(**kw):
     cleanup = lk.fresh_database()
     database.set_admin_fingerprint(lk.ADMIN_FP)
     core = lk.build_world(**kw)
+    core.write_account_db(os.path.join(os.path.dirname(database.DB_PATH), "dc.db"))
+    database.ensure_contacts_first_seen_batch(list(core.contacts), time.time() - 400 * lk.DAY)
     bot = lk.make_bot(core)
     try:
         with lk.quiet_sends() as sent:

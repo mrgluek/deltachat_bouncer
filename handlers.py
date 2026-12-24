@@ -142,6 +142,11 @@ def handle_dc_info_message(bot, accid, event):
                 return
         except Exception as e:
             config.logger.error(f"Ban check failed for contact {info_contact_id} in chat {dc_chat_id}: {e}")
+        if isinstance(info_contact_id, int) and info_contact_id > 9:
+            try:
+                database.record_member_added(dc_chat_id, info_contact_id, time.time())
+            except Exception as e:
+                config.logger.error(f"Failed to record the addition of contact {info_contact_id} to chat {dc_chat_id}: {e}")
 
     if is_member_event:
         catalog_channel = database.get_catalog_channel_by_chat_id(dc_chat_id)

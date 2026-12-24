@@ -6,7 +6,9 @@ reactions, the delayed-command debouncer, and small chat-lookup utilities.
 import ipaddress
 import logging
 import os
+import pathlib
 import re
+import sqlite3
 import threading
 import time
 
@@ -129,6 +131,33 @@ def get_contacts_map(bot, accid, ids) -> dict:
             except Exception:
                 continue
     return out
+
+
+_core_db_paths: dict = {}  # accid -> (rpc, path of the account database)
+
+
+def get_member_add_times(bot, accid, chat_id) -> dict | None:
+    """{contact_id: when the core has the contact added to this group} for the current members, one
+    query for the whole chat. The JSON-RPC API does not give it, so it is read (read-only) from the
+    account database; 0 means the core does not know. None if it cannot be read."""
+    try:
+        cached = _core_db_paths.get(accid)
+        if cached is None or cached[0] is not bot.rpc:
+            path = bot.rpc.get_info(accid).get("database_dir")
+            if not isinstance(path, str) or not path:
+                raise ValueError("the core did not give the account database path")
+            cached = _core_db_paths[accid] = (bot.rpc, path)
+        uri = pathlib.Path(os.path.abspath(cached[1])).as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        try:
+            return dict(conn.execute(
+                "SELECT contact_id, add_timestamp FROM chats_contacts "
+                "WHERE chat_id = ? AND add_timestamp >= remove_timestamp", (chat_id,)).fetchall())
+        finally:
+            conn.close()
+    except Exception as e:
+        config.logger.error(f"Could not read member add times of chat {chat_id} from the core database: {e}")
+        return None
 
 
 def get_messages_map(bot, accid, ids) -> dict:

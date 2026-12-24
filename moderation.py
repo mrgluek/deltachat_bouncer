@@ -57,6 +57,21 @@ def _get_top_posters_report(bot, accid, chat_id):
             continue
     return report
 
+def _member_since(bot, accid, chat_id, member_ids, now) -> tuple[dict, bool]:
+    """({contact_id: since when the member's activity in this group is counted}, complete).
+
+    That is the latest of first-seen and the addition to the group, the latter as recorded by the
+    bot and as the core has it. A contact without a first-seen time gets `now`. `complete` is False
+    if the core's add times could not be read."""
+    since = database.get_member_since(chat_id, member_ids, now)
+    core_added = dc_helpers.get_member_add_times(bot, accid, chat_id)
+    if core_added:
+        for cid in since:
+            # never later than now: the time comes from the clock of whoever added the member
+            since[cid] = max(since[cid], min(core_added.get(cid) or 0, now))
+    return since, core_added is not None
+
+
 def _check_chat_inactivity(bot, accid, chat_id) -> str:
     # 1. Ensure we have a monitoring start date for this chat
     monitored_since = database.get_chat_monitored_since(chat_id)
@@ -78,6 +93,8 @@ def _check_chat_inactivity(bot, accid, chat_id) -> str:
     active_count = 0
     inactive_users = []
     lurkers_skipped = 0
+    since_map, _complete = _member_since(
+        bot, accid, chat_id, [c for c in contacts if c != config.DC_CONTACT_ID_SELF and c > 9], now)
     
     for contact_id in contacts:
         if contact_id == config.DC_CONTACT_ID_SELF:
@@ -98,15 +115,19 @@ def _check_chat_inactivity(bot, accid, chat_id) -> str:
             name = contact.name or contact.display_name or "Unknown"
             address = contact.address or "no_email@example.com"
             
+            since = since_map.get(contact_id, now)
             if last_seen == 0:
-                # Only report "never seen" if we have been monitoring for at least 30 days
-                if now - monitored_since >= config.INACTIVITY_SECONDS_THRESHOLD:
+                # Only report "never seen" after a full period of observation of this member
+                if now - max(monitored_since, since) >= config.INACTIVITY_SECONDS_THRESHOLD:
                     inactive_users.append(f"• /contact{contact_id} **{name}** ({address}) [never seen]")
                 else:
                     lurkers_skipped += 1
             else:
                 inactive_duration = now - last_seen
-                if inactive_duration > config.INACTIVITY_SECONDS_THRESHOLD:
+                if inactive_duration > config.INACTIVITY_SECONDS_THRESHOLD \
+                        and now - since <= config.INACTIVITY_SECONDS_THRESHOLD:
+                    lurkers_skipped += 1
+                elif inactive_duration > config.INACTIVITY_SECONDS_THRESHOLD:
                     days_ago = int(inactive_duration / (24 * 3600))
                     date_str = datetime.fromtimestamp(last_seen).strftime("%-d %b %Y")
                     inactive_users.append(f"• /contact{contact_id} **{name}** ({address}) [last seen {date_str}, {days_ago}d ago]")
@@ -199,14 +220,16 @@ def _get_chat_autokick_overview(bot, accid, chat_id: int, days: int) -> dict:
     away_count = 0
 
     # Reads for the whole chat, one call each (this used to be about 4 RPC and 5 queries per member):
-    # the members' contacts in one batch, first-seen times, this chat's warnings, the away table and
+    # the members' contacts in one batch, first-seen and add times, this chat's warnings, the away table and
     # the ignore list, all read once before the loop
     member_ids = [c for c in contacts if c != config.DC_CONTACT_ID_SELF and c > 9]
     contact_map = dc_helpers.get_contacts_map(bot, accid, member_ids)
-    first_seen_map = database.get_contacts_first_seen(member_ids)
+    # before anybody is judged: every member gets a first-seen time
+    since_map, since_complete = _member_since(bot, accid, chat_id, member_ids, now)
     warnings = database.get_autokick_warnings_for_chat(chat_id)
     away = database.get_all_away_status()
     ignored_fps = None  # loaded on the first member past the warning threshold
+    outdated_warnings = []
 
     for contact_id in member_ids:
         contact = contact_map.get(contact_id)
@@ -231,27 +254,24 @@ def _get_chat_autokick_overview(bot, accid, chat_id: int, days: int) -> dict:
             name = contact.name or contact.display_name or "Unknown"
             address = contact.address or "no_email@example.com"
 
-            first_seen = first_seen_map.get(contact_id)
+            # Inactivity counts from the latest of: last message, first-seen, addition to this group
+            since = since_map[contact_id]
+            inactive_duration = now - max(last_seen, since)
+            days_ago = int(inactive_duration / (24 * 3600))
             if last_seen == 0:
-                if first_seen is not None:
-                    inactive_duration = now - first_seen
-                    days_ago = int(inactive_duration / (24 * 3600))
-                    reason = f"never seen in {days_ago}d of observation"
-                else:
-                    inactive_duration = now - monitored_since
-                    days_ago = int(inactive_duration / (24 * 3600))
-                    reason = f"never seen in >{days_ago}d of observation"
+                reason = f"never seen in {days_ago}d of observation"
             else:
-                inactive_duration = now - last_seen
-                days_ago = int(inactive_duration / (24 * 3600))
                 reason = f"inactive for {days_ago}d (threshold: {days}d)"
 
-            # If the user is currently active (less than warning threshold), clear any old warning
+            # A warning counts only within the current inactivity period
+            warned_at = warnings.get(contact_id)
+            if warned_at is not None and (inactive_duration < warn_threshold_seconds
+                                          or warned_at < max(last_seen, since)):
+                outdated_warnings.append(contact_id)
+                del warnings[contact_id]
+
             if inactive_duration < warn_threshold_seconds:
                 total_members += 1
-                if contact_id in warnings:
-                    database.clear_autokick_warning(chat_id, contact_id)
-
                 if last_seen == 0:
                     silent_count += 1
                     days_left = max(1, warn_threshold_days - days_ago)
@@ -291,6 +311,10 @@ def _get_chat_autokick_overview(bot, accid, chat_id: int, days: int) -> dict:
 
         except Exception as e:
             config.logger.error(f"Error checking contact {contact_id} in autokick candidates: {e}")
+
+    database.clear_autokick_warnings_many(chat_id, outdated_warnings)
+    if not since_complete:
+        kick_candidates = []  # without the add times nobody is removed
 
     return {
         "monitored_days": monitored_days,

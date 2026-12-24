@@ -11,6 +11,7 @@ run against an older checkout too (copy this file and the script into it).
 import asyncio
 import contextlib
 import os
+import sqlite3
 import tempfile
 import time
 from collections import Counter
@@ -70,6 +71,26 @@ class FakeCore:
     @property
     def total(self):
         return sum(self.calls.values())
+
+    # -- account --
+    account_db = None
+
+    def write_account_db(self, path, added_at=0):
+        """The part of the core's account database the bot reads: who is in which chat since when."""
+        conn = sqlite3.connect(path)
+        with conn:
+            conn.execute("CREATE TABLE chats_contacts (chat_id INTEGER, contact_id INTEGER, "
+                         "add_timestamp INTEGER NOT NULL DEFAULT 0, remove_timestamp INTEGER NOT NULL DEFAULT 0, "
+                         "UNIQUE (chat_id, contact_id))")
+            conn.executemany("INSERT INTO chats_contacts (chat_id, contact_id, add_timestamp) VALUES (?, ?, ?)",
+                             [(chat_id, cid, added_at) for chat_id, chat in self.chats.items()
+                              for cid in chat["members"]])
+        conn.close()
+        self.account_db = path
+
+    def get_info(self, accid):
+        self._count("get_info")
+        return {"database_dir": self.account_db}
 
     # -- chats --
     def get_chatlist_entries(self, accid, *_):
