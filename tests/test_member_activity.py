@@ -54,12 +54,19 @@ class Base(unittest.TestCase):
     def ago(self, days):
         return self.now - days * lk.DAY
 
-    def set_core_add_time(self, when):
+    def set_core_add_time(self, when, contact_id=MEMBER):
         conn = sqlite3.connect(self.account_db)
         with conn:
             conn.execute("UPDATE chats_contacts SET add_timestamp = ? WHERE chat_id = ? AND contact_id = ?",
-                         (int(when), CHAT, MEMBER))
+                         (int(when), CHAT, contact_id))
         conn.close()
+
+    def member_added_message(self, contact_id, chat_id=CHAT):
+        from deltachat2 import SystemMessageType
+        msg = SimpleNamespace(id=1, chat_id=chat_id, from_id=OTHER, text="added", quote=None, is_info=True,
+                              system_message_type=SystemMessageType.MEMBER_ADDED_TO_GROUP,
+                              info_contact_id=contact_id)
+        handlers.handle_dc_info_message(self.bot, lk.ACCID, SimpleNamespace(msg=msg))
 
     def monitor(self):
         moderation._monitor_pass(self.bot, lk.ACCID, [CHAT], {CHAT: "Group"})
@@ -108,22 +115,14 @@ class TestStartOfPeriod(Base):
                     self.assert_left_alone()
 
     def test_period_counts_from_the_member_added_message(self):
-        from deltachat2 import SystemMessageType
         self.group(last_seen=self.ago(300), first_seen_days=400)  # no add time in the core
-        msg = SimpleNamespace(id=1, chat_id=CHAT, from_id=OTHER, text="added", quote=None, is_info=True,
-                              system_message_type=SystemMessageType.MEMBER_ADDED_TO_GROUP,
-                              info_contact_id=MEMBER)
-        handlers.handle_dc_info_message(self.bot, lk.ACCID, SimpleNamespace(msg=msg))
+        self.member_added_message(MEMBER)
         self.monitor()
         self.assert_left_alone()
 
     def test_member_added_message_records_first_seen(self):
-        from deltachat2 import SystemMessageType
         self.group()
-        msg = SimpleNamespace(id=1, chat_id=CHAT + 1, from_id=OTHER, text="added", quote=None, is_info=True,
-                              system_message_type=SystemMessageType.MEMBER_ADDED_TO_GROUP,
-                              info_contact_id=MEMBER)
-        handlers.handle_dc_info_message(self.bot, lk.ACCID, SimpleNamespace(msg=msg))
+        self.member_added_message(MEMBER, chat_id=CHAT + 1)
         self.assertIsNotNone(database.get_contact_first_seen(MEMBER))
 
     def test_long_inactive_member_is_still_warned_and_then_removed(self):
@@ -179,6 +178,58 @@ class TestStoredWarnings(Base):
         self.assertAlmostEqual(database.get_autokick_warning(CHAT, MEMBER), time.time(), delta=60)
 
 
+class TestBotOwnTime(Base):
+    """A member's period starts no earlier than the bot's own time in the group."""
+
+    def established(self, **kw):
+        kw.setdefault("last_seen", self.ago(200))
+        self.group(first_seen_days=400, added_days=350, **kw)
+
+    def test_period_starts_no_earlier_than_monitoring(self):
+        for last_seen in (self.ago(100), 0):
+            with self.subTest(never_seen=not last_seen):
+                self.setUp()
+                self.established(last_seen=last_seen)
+                database.set_chat_monitored_since(CHAT, self.ago(1))
+                self.monitor()
+                self.assert_left_alone()
+
+    def test_period_starts_no_earlier_than_the_bots_add_time_of_the_core(self):
+        self.established()
+        self.set_core_add_time(self.ago(1), contact_id=1)
+        database.record_autokick_warning(CHAT, MEMBER, self.ago(95))
+        self.monitor()
+        self.assert_left_alone()
+
+    def test_period_starts_no_earlier_than_the_bots_recorded_addition(self):
+        self.established()  # no add time of the bot in the core
+        database.record_autokick_warning(CHAT, MEMBER, self.ago(95))
+        self.member_added_message(1)
+        self.monitor()
+        self.assert_left_alone()
+
+    def test_group_without_the_bot_is_skipped(self):
+        self.established()
+        database.record_autokick_warning(CHAT, MEMBER, self.ago(2))
+        self.core.chats[CHAT]["members"] = [OTHER, MEMBER, 40]
+        self.core.contacts[40] = lk.make_contact(40, self.ago(200))
+        with lk.Measure(self.core) as m:
+            self.monitor()
+        self.assert_left_alone()
+        self.assertEqual(self.sent, [])
+        self.assertLessEqual(m.db.writes, 1)
+        # in the group again, with nothing about it in the core or in a message
+        self.core.chats[CHAT]["members"] = [1, OTHER, MEMBER]
+        self.monitor()
+        self.assert_left_alone()
+
+    def test_bounce_report_starts_no_earlier_than_the_bots_add_time(self):
+        self.established(days=0)
+        self.set_core_add_time(self.ago(1), contact_id=1)
+        report = moderation._check_chat_inactivity(self.bot, lk.ACCID, CHAT)
+        self.assertNotIn(f"/contact{MEMBER} ", report)
+
+
 class TestPassCost(Base):
     GROUPS = 160
 
@@ -188,7 +239,7 @@ class TestPassCost(Base):
         bot = lk.make_bot(core)
         everybody = sorted({c for chat in core.chats.values() for c in chat["members"] if c > 9})
         self.assertGreaterEqual(len(everybody), 1000)
-        # as after an update: no first-seen times, and a stored warning for every membership
+        # no first-seen times yet, a stored warning for every membership
         database.set_chats_monitored_since_many(list(core.chats), self.ago(200))
         for chat_id, chat in core.chats.items():
             database.set_chat_autokick(chat_id, 90)

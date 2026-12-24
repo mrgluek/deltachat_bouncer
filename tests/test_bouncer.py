@@ -1011,7 +1011,7 @@ class TestBouncerBot(unittest.TestCase):
         # 20: active 5d ago (skip)
         # 30: inactive 85d ago (warning threshold is 83d -> should warn!)
         # 40: inactive 95d ago (should warn!)
-        mock_bot.rpc.get_chat_contacts.return_value = [10, 20, 30, 40]
+        mock_bot.rpc.get_chat_contacts.return_value = [1, 10, 20, 30, 40]
         mock_bot.rpc.create_chat_by_contact_id.side_effect = lambda accid, cid: 9000 + cid
         mock_bot.rpc.get_basic_chat_info.return_value = {"name": "Test Group"}
 
@@ -1075,7 +1075,7 @@ class TestBouncerBot(unittest.TestCase):
         # Contact 30: inactive 95d, has /away status -> MUST NOT be warned or kicked
         # Contact 40: inactive 95d, has ignored fingerprint -> MUST NOT be warned or kicked
         # Contact 50: inactive 95d, normal -> CAN be warned/kicked
-        mock_bot.rpc.get_chat_contacts.return_value = [30, 40, 50]
+        mock_bot.rpc.get_chat_contacts.return_value = [1, 30, 40, 50]
         mock_bot.rpc.create_chat_by_contact_id.side_effect = lambda accid, cid: 9000 + cid
         mock_bot.rpc.get_basic_chat_info.return_value = {"name": "Test Group"}
 

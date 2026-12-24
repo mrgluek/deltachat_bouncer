@@ -977,6 +977,13 @@ def clear_autokick_warnings_many(chat_id: int, contact_ids):
         conn.executemany("DELETE FROM autokick_warnings WHERE chat_id = ? AND contact_id = ?", rows)
 
 
+def restart_chat_monitoring(chat_id: int, timestamp: float):
+    """Monitoring of the chat starts anew at `timestamp`: its warnings are dropped."""
+    with _writer_transaction() as conn:
+        conn.execute("UPDATE chats SET monitored_since = ? WHERE chat_id = ?", (timestamp, chat_id))
+        conn.execute("DELETE FROM autokick_warnings WHERE chat_id = ?", (chat_id,))
+
+
 def clear_chat_autokick_warnings(chat_id: int):
     """Clear all autokick warnings for a chat."""
     with _writer_transaction() as conn:
@@ -1188,8 +1195,9 @@ def record_member_added(chat_id: int, contact_id: int, timestamp: float):
                        (chat_id, contact_id, timestamp))
 
 
-def get_member_since(chat_id: int, contact_ids, now: float) -> dict:
-    """{contact_id: the later of first-seen and the recorded addition to this group} for every id.
+def get_member_since(chat_id: int, contact_ids, now: float, own_id: int) -> dict:
+    """{contact_id: the latest of first-seen, the recorded addition to this group and the recorded
+    addition of own_id (the bot) to it} for every id.
     Contacts without a first-seen time get `now`, stored before the result is returned. One read
     connection and at most one write transaction, however many ids."""
     ids = list(dict.fromkeys(contact_ids))
@@ -1205,7 +1213,8 @@ def get_member_since(chat_id: int, contact_ids, now: float) -> dict:
         cursor.execute("SELECT contact_id, added_at FROM chat_member_added WHERE chat_id = ?", (chat_id,))
         added.update(cursor.fetchall())
     ensure_contacts_first_seen_batch([cid for cid in ids if first_seen.get(cid) is None], now)
-    return {cid: max(first_seen.get(cid) or now, added.get(cid) or 0) for cid in ids}
+    own_added = added.get(own_id) or 0
+    return {cid: max(first_seen.get(cid) or now, added.get(cid) or 0, own_added) for cid in ids}
 
 
 def increment_transport_sent(addr: str):
