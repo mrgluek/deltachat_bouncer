@@ -73,6 +73,14 @@ import web.templates.channel
 import web.templates.feed
 import web.templates.landing
 
+def _long_standing(test, *contact_ids):
+    """Members the bot has known for a long time, in a group the core has no add times for."""
+    database.ensure_contacts_first_seen_batch(list(contact_ids), time.time() - 400 * 86400)
+    core_times = patch.object(dc_helpers, "get_member_add_times", return_value={})
+    core_times.start()
+    test.addCleanup(core_times.stop)
+
+
 class TestBouncerBot(unittest.TestCase):
     def setUp(self):
         database.close_db()
@@ -504,6 +512,7 @@ class TestBouncerBot(unittest.TestCase):
             self.assertEqual(database.get_chat_autokick(7010), 0)
 
     def test_perform_autokick_for_chat(self):
+        _long_standing(self, 10, 20, 30, 40)
         mock_bot = MagicMock()
         chat_id = 7020
         now = time.time()
@@ -657,6 +666,7 @@ class TestBouncerBot(unittest.TestCase):
             self.assertIn("Cannot kick the bot administrator", mock_send.call_args[0][3])
 
     def test_bounce_inactivity_threshold_21_days(self):
+        _long_standing(self, 301, 302)
         self.assertEqual(config.INACTIVITY_DAYS_THRESHOLD, 21)
         self.assertEqual(config.INACTIVITY_SECONDS_THRESHOLD, 21 * 24 * 3600)
 
@@ -989,6 +999,7 @@ class TestBouncerBot(unittest.TestCase):
         self.assertEqual(dc_helpers._get_chat_autokick_warn_threshold(1), 1)
 
     def test_perform_autokick_warnings_private_dm_and_24h_broadcast(self):
+        _long_standing(self, 10, 20, 30, 40)
         mock_bot = MagicMock()
         chat_id = 7050
         now = time.time()
@@ -1000,7 +1011,7 @@ class TestBouncerBot(unittest.TestCase):
         # 20: active 5d ago (skip)
         # 30: inactive 85d ago (warning threshold is 83d -> should warn!)
         # 40: inactive 95d ago (should warn!)
-        mock_bot.rpc.get_chat_contacts.return_value = [10, 20, 30, 40]
+        mock_bot.rpc.get_chat_contacts.return_value = [1, 10, 20, 30, 40]
         mock_bot.rpc.create_chat_by_contact_id.side_effect = lambda accid, cid: 9000 + cid
         mock_bot.rpc.get_basic_chat_info.return_value = {"name": "Test Group"}
 
@@ -1054,6 +1065,7 @@ class TestBouncerBot(unittest.TestCase):
             mock_send.assert_not_called()
 
     def test_autokick_away_and_ignored_fingerprint_exemptions(self):
+        _long_standing(self, 30, 40, 50)
         mock_bot = MagicMock()
         chat_id = 7060
         now = time.time()
@@ -1063,7 +1075,7 @@ class TestBouncerBot(unittest.TestCase):
         # Contact 30: inactive 95d, has /away status -> MUST NOT be warned or kicked
         # Contact 40: inactive 95d, has ignored fingerprint -> MUST NOT be warned or kicked
         # Contact 50: inactive 95d, normal -> CAN be warned/kicked
-        mock_bot.rpc.get_chat_contacts.return_value = [30, 40, 50]
+        mock_bot.rpc.get_chat_contacts.return_value = [1, 30, 40, 50]
         mock_bot.rpc.create_chat_by_contact_id.side_effect = lambda accid, cid: 9000 + cid
         mock_bot.rpc.get_basic_chat_info.return_value = {"name": "Test Group"}
 
@@ -1097,6 +1109,7 @@ class TestBouncerBot(unittest.TestCase):
             self.assertIn(50, c_ids)
 
     def test_bounce_command_with_autokick(self):
+        _long_standing(self, 10, 30)
         mock_bot = MagicMock()
         chat_id = 7070
         now = time.time()
