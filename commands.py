@@ -3,6 +3,7 @@
 
 Calls into moderation.py for the autokick overview/inactivity report used
 by /bounce, and into web.routes for cache invalidation used by /url."""
+import hmac
 import os
 import re
 import tempfile
@@ -30,6 +31,14 @@ def initadmin_command(bot, accid, event):
 
     if admin_email or admin_fp:
         dc_helpers._send(bot, accid, msg.chat_id, "❌ Admin is already set. Use `set_admin.py` on the server to change.")
+        return
+
+    # Optional: with INITADMIN_TOKEN set, whoever claims the bot has to know it
+    token = os.environ.get("INITADMIN_TOKEN", "").strip()
+    given = (event.payload or "").strip() if token else ""
+    if token and not hmac.compare_digest(given.encode(), token.encode()):
+        dc_helpers._send(bot, accid, msg.chat_id,
+                         "❌ This bot asks for a code: send /initadmin <code> (INITADMIN_TOKEN on the server).")
         return
 
     private_chat_message = "❌ The bot needs an end-to-end encrypted private chat first. Send /initadmin there."
@@ -311,9 +320,16 @@ def _slap_work(bot, accid, event, now):
 @config.dc_cli.on(events.NewMessage(command="/me"))
 def me_command(bot, accid, event):
     msg = event.msg
-    query = event.payload.strip() if event.payload else ""
+    query = dc_helpers.quote_untrusted(event.payload, config.ME_MAX_TEXT)
     if not query:
         return
+
+    now = time.time()
+    if (now - state._chat_me_anti_spam.get(msg.chat_id, 0) < config.ME_COOLDOWN_SECONDS
+            and not dc_helpers._is_dc_admin(bot, accid, msg.from_id)):
+        dc_helpers._react(bot, accid, msg.id, "⏳")
+        return
+    state._chat_me_anti_spam[msg.chat_id] = now
 
     try:
         sender_contact = bot.rpc.get_contact(accid, msg.from_id)
@@ -321,13 +337,13 @@ def me_command(bot, accid, event):
     except Exception:
         sender_name = "Unknown"
 
-    reply_text = f"_{sender_name} {query}_"
+    reply_text = f"_{dc_helpers.one_line(sender_name, 60)} {query}_"
     dc_helpers._send(bot, accid, msg.chat_id, reply_text)
 
 @config.dc_cli.on(events.NewMessage(command="/away"))
 def away_command(bot, accid, event):
     msg = event.msg
-    text = event.payload.strip() if event.payload else ""
+    text = dc_helpers.quote_untrusted(event.payload, config.AWAY_MAX_TEXT)
     
     try:
         sender_contact = bot.rpc.get_contact(accid, msg.from_id)

@@ -4,6 +4,19 @@ services:
     container_name: deltachat_bouncer
     init: true
     restart: always
+    # The bot runs as root inside the container (its data directory is root's). It needs none of the
+    # capabilities dropped here, and nothing it starts may gain more. SETUID/SETGID stay: the sticker
+    # converter drops to nobody.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - AUDIT_WRITE
+      - MKNOD
+      - NET_BIND_SERVICE
+      - NET_RAW
+      - SETFCAP
+      - SETPCAP
+      - SYS_CHROOT
     # Docker's default soft limit is 1024 open files. Each cmping/cmcall
     # deltachat-rpc-server keeps every profile's database open, and a run out
     # of descriptors fails every DNS lookup (EMFILE), reported by core as
@@ -24,6 +37,8 @@ services:
       - ./data/cmcall_cache:/root/.cache/cmcall
     ports:
       - "127.0.0.1:8080:8080"
+    # WEB_TRUST_DOCKER_GATEWAY: the port above is published on the host's loopback, so a proxy there reaches the
+    # bot from the Docker gateway; rate limits are then per X-Forwarded-For address (0 = one shared limit)
     environment:
       - PORT=8080
       - BASE_URL
@@ -117,6 +132,8 @@ services:
       - INSTANCE_CONTACT_EMAIL
       - AVATAR_MISS_CACHE_SECONDS
       - WEB_TRUSTED_PROXIES
+      - WEB_TRUST_DOCKER_GATEWAY=${WEB_TRUST_DOCKER_GATEWAY:-1}
+      - INITADMIN_TOKEN
       - U2NET_HOME=/app/data/u2net
       - REMBG_HOME=/app/data/u2net
       - ENABLE_REMBG

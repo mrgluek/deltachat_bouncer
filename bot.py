@@ -675,8 +675,24 @@ def on_start(bot, args):
     t_groups.start()
 
 
+def secure_data_dir(data_dir: str | None = None):
+    """The data directory holds the account (private key, relay passwords): owner only, also for what the
+    bot and deltachat-rpc-server create from now on."""
+    os.umask(0o077)
+    data_dir = data_dir or os.environ.get("DC_DB_DIR")
+    if not data_dir:
+        return
+    for path in (data_dir, os.path.join(data_dir, "accounts")):
+        try:
+            if os.path.isdir(path):
+                os.chmod(path, 0o700)
+        except OSError as e:
+            config.logger.warning(f"Could not restrict the permissions of {path}: {e}")
+
+
 if __name__ == "__main__":
     import sys
+    secure_data_dir()
     
     # Handle 'init transport' CLI command
     if len(sys.argv) > 2 and sys.argv[1] == "init" and sys.argv[2] == "transport":

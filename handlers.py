@@ -32,10 +32,101 @@ import verdict
 import web.routes
 
 
-def _one_line(text: str, limit: int) -> str:
-    """Text chosen by a sender, for a message that carries commands: one line, at most `limit` characters."""
-    text = " ".join((text or "").split())
-    return text if len(text) <= limit else text[:max(0, limit - 1)].rstrip() + "…"
+# The commands handle_all_messages runs itself (they carry an id, so no command filter matches them). The
+# per-sender limit and the membership check of config.dc_cli.on apply to them too.
+_DYNAMIC_COMMAND_RE = re.compile(
+    r'^/(?:(?:chat|dchannel)(?:desc|web|approve|reject|ban|report)?\s*\d|dchannelpub|(?:approve|decline|contact)\s*\d)',
+    re.IGNORECASE)
+
+
+def _unlink_quietly(path):
+    try:
+        os.unlink(path)
+    except OSError as e:
+        config.logger.warning(f"Failed to delete temp vCard file {path}: {e}")
+
+
+def _send_vcard(bot, accid, chat_id, contact_id):
+    """Queues the contact card of /contact<ID>. The event thread does not wait for the paced outbox."""
+    vcard_content = bot.rpc.make_vcard(accid, [contact_id])
+    with tempfile.NamedTemporaryFile(suffix=".vcf", mode="w", delete=False) as f:
+        f.write(vcard_content)
+        path = f.name
+    data = MsgData(file=path, viewtype="Vcard")
+    sent = dc_helpers.outbox.submit(lambda: dc_helpers._send_now(bot, accid, chat_id, data),
+                                    priority=dc_helpers.PRIO_REPLY, label=f"vCard to chat {chat_id}")
+    sent.add_done_callback(lambda _done: _unlink_quietly(path))  # the core reads the file when it sends
+
+
+def _notify_about_away(bot, accid, msg, away_map):
+    """Tells the author of `msg` privately about away members they replied to or named."""
+    wanted = []  # (contact id, True when named by a reply)
+    quote = getattr(msg, "quote", None)
+    if isinstance(quote, dict) and quote.get('message_id'):
+        try:
+            quoted_sender_id = bot.rpc.get_message(accid, quote['message_id']).from_id
+            if quoted_sender_id in away_map:
+                wanted.append((quoted_sender_id, True))
+        except Exception as e:
+            config.logger.error(f"Error checking quote sender in away check: {e}")
+
+    # The away table is intersected with the chat's member ids (cached for MEMBER_CACHE_SECONDS) first,
+    # so a message in a chat with no away member costs no RPC and no query
+    member_ids = dc_helpers.get_chat_member_ids(bot, accid, msg.chat_id) or set()
+    replied = {cid for cid, _ in wanted}
+    wanted += [(cid, False) for cid in away_map if cid in member_ids and cid not in replied]
+    wanted = [(cid, reply) for cid, reply in wanted
+              if cid > 9 and cid != msg.from_id and cid != config.DC_CONTACT_ID_SELF]
+    if not wanted:
+        return
+
+    # One query and one batch of contacts, however many members are away
+    notified = database.get_away_notified(msg.from_id)
+    wanted = [(cid, reply) for cid, reply in wanted if (cid, away_map[cid][1]) not in notified]
+    if not wanted:
+        return
+    contacts = dc_helpers.get_contacts_map(bot, accid, [cid for cid, _ in wanted])
+    message_text = (msg.text or "").lower()
+    private_chat_id = recipient_key = None
+    for contact_id, is_reply in wanted:
+        contact = contacts.get(contact_id)
+        if contact is None:
+            continue
+        try:
+            names = [n.strip().lower() for n in (contact.name, contact.display_name) if n]
+            if not is_reply and not any(
+                    len(name) >= 2 and re.search(r'(?<!\w)' + re.escape(name) + r'(?!\w)', message_text)
+                    for name in names):
+                continue
+            recipient_key = recipient_key or dc_helpers.sender_key(bot, accid, msg.from_id)
+            away_key = dc_helpers.sender_key(bot, accid, contact_id)
+            if not state._away_pair_buckets.allow((recipient_key, away_key)):
+                continue
+            if not state._away_recipient_buckets.allow(recipient_key):
+                return
+            away_text, away_updated_at = away_map[contact_id]
+            database.mark_notified_away(contact_id, msg.from_id, away_updated_at)
+            private_chat_id = private_chat_id or bot.rpc.create_chat_by_contact_id(accid, msg.from_id)
+            away_name = contact.name or contact.display_name or contact.address or "User"
+            dc_helpers._send(bot, accid, private_chat_id,
+                             f"_{dc_helpers.one_line(away_name, 60)} is away: "
+                             f"{dc_helpers.quote_untrusted(away_text, config.AWAY_MAX_TEXT)}_")
+        except Exception as e:
+            config.logger.error(f"Error checking contact {contact_id} in away check: {e}")
+
+
+def _revoke_used_invite(bot, accid, dc_chat_id):
+    """Somebody joined a private catalog chat that has an open single-use link: the link ends here."""
+    catalog_chat = database.get_catalog_chat_by_chat_id(dc_chat_id)
+    if not catalog_chat or not catalog_chat.get('is_private') or not catalog_chat.get('invite_link'):
+        return
+    dc_helpers.withdraw_invite_link(bot, accid, dc_chat_id, catalog_chat['invite_link'])
+    invite_msg_id = catalog_chat.get('invite_msg_id')
+    if invite_msg_id:
+        # Deleting for all is a message too: through the outbox, after the more urgent sends
+        dc_helpers.outbox.submit(lambda: _expire_invite_message(bot, accid, dc_chat_id, invite_msg_id),
+                                 priority=dc_helpers.PRIO_LOW, label=f"expire invite {invite_msg_id}")
+    database.update_catalog_chat_invite_link(dc_chat_id, None, None)
 
 
 def _expire_invite_message(bot, accid, dc_chat_id, invite_msg_id):
@@ -134,6 +225,13 @@ def handle_dc_info_message(bot, accid, event):
                     is_self_removed = True
             except Exception:
                 is_self_removed = True
+
+    # A used single-use link of a private chat is withdrawn first: also when the joiner is removed as banned
+    if is_join_event:
+        try:
+            _revoke_used_invite(bot, accid, dc_chat_id)
+        except Exception as e:
+            config.logger.error(f"Failed to withdraw the used invite link of chat {dc_chat_id}: {e}")
 
     # A banned person was added (by the bot's invite link or by a member): remove them again
     if is_join_event:
@@ -264,25 +362,6 @@ def handle_dc_info_message(bot, accid, event):
                                 config.logger.error(f"Relay note after welcome failed: {note_err}")
                         except Exception as welcome_err:
                             config.logger.error(f"Failed to send welcome greeting: {welcome_err}")
-                
-                # Check if chat is private and has an active invite link to revoke
-                if is_join_event and catalog_chat.get('is_private') and catalog_chat.get('invite_link'):
-                    invite_link = catalog_chat['invite_link']
-                    invite_msg_id = catalog_chat.get('invite_msg_id')
-                    try:
-                        qr_info = bot.rpc.check_qr(accid, invite_link)
-                        if qr_info.get("kind") == "withdrawVerifyGroup":
-                            bot.rpc.set_config_from_qr(accid, invite_link)
-                            config.logger.info(f"Withdrew/invalidated invite link for private chat {dc_chat_id}")
-                    except Exception as qr_err:
-                        config.logger.error(f"Failed to withdraw invite link: {qr_err}")
-
-                    if invite_msg_id:
-                        # Deleting for all is a message too: through the outbox, after the more urgent sends
-                        dc_helpers.outbox.submit(lambda: _expire_invite_message(bot, accid, dc_chat_id, invite_msg_id),
-                                                 priority=dc_helpers.PRIO_LOW, label=f"expire invite {invite_msg_id}")
-
-                    database.update_catalog_chat_invite_link(dc_chat_id, None, None)
             except Exception as e:
                 config.logger.error(f"Failed to update catalog chat member count: {e}")
 
@@ -341,76 +420,14 @@ def handle_all_messages(bot, accid, event):
     away_map = (database.get_all_away_status()
                 if msg.from_id > 9 and msg.from_id != config.DC_CONTACT_ID_SELF and not text.startswith("/") else {})
     if away_map:
-        notified_away_user_ids = set()
-        message_text = (msg.text or "").lower()
+        try:
+            _notify_about_away(bot, accid, msg, away_map)
+        except Exception as e:
+            config.logger.error(f"Away check failed for message {getattr(msg, 'id', None)}: {e}")
 
-        # 1. Check if this message is a reply to an away user
-        if hasattr(msg, "quote") and msg.quote and isinstance(msg.quote, dict):
-            quote_msg_id = msg.quote.get('message_id')
-            if quote_msg_id:
-                try:
-                    quoted_msg = bot.rpc.get_message(accid, quote_msg_id)
-                    quoted_sender_id = quoted_msg.from_id
-                    if quoted_sender_id > 9 and quoted_sender_id != msg.from_id and quoted_sender_id != config.DC_CONTACT_ID_SELF:
-                        details = database.get_away_status_details(quoted_sender_id)
-                        if details:
-                            away_text, away_updated_at = details
-                            # Debounce: check if we already notified this recipient about this specific away session
-                            if not database.has_notified_away(quoted_sender_id, msg.from_id, away_updated_at):
-                                database.mark_notified_away(quoted_sender_id, msg.from_id, away_updated_at)
-                                notified_away_user_ids.add(quoted_sender_id)
-                                private_chat_id = bot.rpc.create_chat_by_contact_id(accid, msg.from_id)
-                                away_contact = bot.rpc.get_contact(accid, quoted_sender_id)
-                                away_name = away_contact.name or away_contact.display_name or away_contact.address or "User"
-                                dc_helpers._send(bot, accid, private_chat_id, f"_{away_name} is away: {away_text}_")
-                except Exception as e:
-                    config.logger.error(f"Error checking quote sender in away check: {e}")
+    if _DYNAMIC_COMMAND_RE.match(text) and not config._command_allowed(bot, accid, event):
+        return
 
-        # 2. Check if this message mentions any away user in the current chat by their full name
-        # The away table is intersected with the chat's member ids (cached for MEMBER_CACHE_SECONDS) first,
-        # so a message in a chat with no away member costs no RPC and no query
-        member_ids = dc_helpers.get_chat_member_ids(bot, accid, msg.chat_id) or set()
-        chat_contacts = [cid for cid in away_map if cid in member_ids]
-
-        for contact_id in chat_contacts:
-            if contact_id <= 9 or contact_id == msg.from_id or contact_id == config.DC_CONTACT_ID_SELF:
-                continue
-            if contact_id in notified_away_user_ids:
-                continue
-
-            details = away_map.get(contact_id)
-            if not details:
-                continue
-
-            away_text, away_updated_at = details
-            if database.has_notified_away(contact_id, msg.from_id, away_updated_at):
-                continue
-
-            try:
-                contact = bot.rpc.get_contact(accid, contact_id)
-                names_to_check = []
-                if contact.name:
-                    names_to_check.append(contact.name.strip().lower())
-                if contact.display_name:
-                    names_to_check.append(contact.display_name.strip().lower())
-
-                mentioned = False
-                for name in names_to_check:
-                    if name and len(name) >= 2:
-                        pattern = r'(?i)(?<!\w)' + re.escape(name) + r'(?!\w)'
-                        if re.search(pattern, message_text):
-                            mentioned = True
-                            break
-
-                if mentioned:
-                    database.mark_notified_away(contact_id, msg.from_id, away_updated_at)
-                    notified_away_user_ids.add(contact_id)
-                    private_chat_id = bot.rpc.create_chat_by_contact_id(accid, msg.from_id)
-                    away_name = contact.name or contact.display_name or contact.address or "User"
-                    dc_helpers._send(bot, accid, private_chat_id, f"_{away_name} is away: {away_text}_")
-            except Exception as e:
-                config.logger.error(f"Error checking contact {contact_id} in away check: {e}")
-    
     # Catalog review and reports: /chatapprove<ID>, /dchannelreport<ID>, /dchannelweb<ID>on, ...
     # Checked first: they start with /chat and /dchannel like the commands below.
     if text.startswith(("/chat", "/dchannel")) and catalog_review.handle_dynamic_command(bot, accid, msg, text):
@@ -495,9 +512,9 @@ def handle_all_messages(bot, accid, event):
                         dc_helpers._send(bot, accid, msg.chat_id, "❌ You cannot send join requests.")
                         return
                     contact = bot.rpc.get_contact(accid, msg.from_id)
-                    requester_name = _one_line(contact.name or contact.display_name or contact.address or "Unknown",
-                                               config.JOIN_REQUEST_MAX_NAME)
-                    message_payload = _one_line(message_payload, config.JOIN_REQUEST_MAX_TEXT)
+                    requester_name = dc_helpers.quote_untrusted(
+                        contact.name or contact.display_name or contact.address or "Unknown", config.JOIN_REQUEST_MAX_NAME)
+                    message_payload = dc_helpers.quote_untrusted(message_payload, config.JOIN_REQUEST_MAX_TEXT)
                     request_id, created = database.add_pending_request_once(
                         catalog_id, chat_id, msg.from_id, requester_name, message_payload,
                         config.JOIN_REQUEST_OPEN_DAYS * 86400)
@@ -731,6 +748,7 @@ def handle_all_messages(bot, accid, event):
                 catalog_chat = database.get_catalog_chat_by_chat_id(req['chat_id'])
                 chat_name = catalog_chat['name'] if catalog_chat else "Group"
                 
+                reason = dc_helpers.quote_untrusted(reason, config.JOIN_REQUEST_MAX_TEXT)
                 if reason:
                     decline_msg = f"❌ Your request to join chat **{chat_name}** has been declined.\nComment: {reason}"
                 else:
@@ -763,26 +781,7 @@ def handle_all_messages(bot, accid, event):
                     
                     if contact_id in chat_contact_ids or dc_helpers._is_dc_admin(bot, accid, msg.from_id):
                         config.logger.debug(f"Sharing contact {contact_id} in chat {msg.chat_id}")
-                        temp_path = None
-                        try:
-                            # Generate vCard content using core RPC
-                            vcard_content = bot.rpc.make_vcard(accid, [contact_id])
-                            
-                            # Create a temporary file to hold the vCard
-                            with tempfile.NamedTemporaryFile(suffix=".vcf", mode="w", delete=False) as f:
-                                f.write(vcard_content)
-                                temp_path = f.name
-                            
-                            # Send the vCard as a message
-                            # wait: the temp file is deleted right after, the core reads it when sending
-                            dc_helpers.queue_msg(bot, accid, msg.chat_id, MsgData(file=temp_path, viewtype="Vcard"), wait=True)
-                            config.logger.debug(f"Successfully shared contact {contact_id}")
-                        finally:
-                            if temp_path and os.path.exists(temp_path):
-                                try:
-                                    os.unlink(temp_path)
-                                except Exception as e:
-                                    config.logger.warning(f"Failed to delete temp vCard file {temp_path}: {e}")
+                        _send_vcard(bot, accid, msg.chat_id, contact_id)
                     else:
                         config.logger.warning(f"User {msg.from_id} tried to access contact {contact_id} not in chat {msg.chat_id}")
                 except Exception as e:

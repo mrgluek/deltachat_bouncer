@@ -193,6 +193,7 @@ class TestJoinRequests(unittest.TestCase):
             item = database.get_catalog_chat_by_chat_id(target)
             for cid in (5000, 5001, 5002):
                 core.contacts[cid] = lk.make_contact(cid, time.time())
+            core.chats[900] = {"type": "Single", "members": [5000], "name": "direct"}
             state._join_request_anti_spam.clear()
 
             def request(sender, text):
@@ -348,6 +349,9 @@ class TestActivityPub(unittest.TestCase):
         import json
         import web.ap_routes as ap_routes
         cleanup = lk.fresh_database()
+        psl = patch.object(state, "_whois_psl", (time.time(), {"example", "org"}))  # no download
+        psl.start()
+        self.addCleanup(psl.stop)
         try:
             token = database.add_catalog_channel(79, "C", "d", 5, "https://i.delta.chat/#z", is_public=1,
                                                  token="capchannel12")

@@ -44,7 +44,7 @@ logger = logging.getLogger("bouncer_bot")
 if os.environ.get("CALL_DEBUG_LOG", "").strip().lower() not in ("1", "true", "yes", "on"):
     for _webrtc_logger in ("aioice", "aiortc"):
         logging.getLogger(_webrtc_logger).setLevel(logging.WARNING)
-VERSION = "2.60.2"
+VERSION = "2.61.0"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -109,20 +109,28 @@ def _command_allowed(bot, accid, event) -> bool:
     sender = getattr(msg, "from_id", None)
     if not isinstance(sender, int) or sender <= 9 or sender == DC_CONTACT_ID_SELF:
         return True
-    if command_buckets.allow(sender):
+    import dc_helpers  # config is imported first
+
+    def is_admin():  # asked only when a command would be refused
+        try:
+            return dc_helpers._is_dc_admin(bot, accid, sender)
+        except Exception:
+            return False
+
+    if command_buckets.enabled and not command_buckets.allow(dc_helpers.sender_key(bot, accid, sender)):
+        if not is_admin():
+            logger.debug(f"Command from contact {sender} ignored: per-sender limit")
+            return False
         return True
-    try:  # only now, when the bucket is empty, is it worth asking whether this is the admin
-        import dc_helpers
-        if dc_helpers._is_dc_admin(bot, accid, sender):
-            return True
-    except Exception:
-        pass
-    logger.debug(f"Command from contact {sender} ignored: per-sender limit")
-    return False
+    if not dc_helpers.sender_may_command(bot, accid, msg) and not is_admin():
+        logger.info(f"Command from contact {sender} ignored: not a current member of chat {msg.chat_id}")
+        return False
+    return True
 
 
 def _on_with_sender_limit(event_filter):
-    """dc_cli.on for commands: the handler runs only while the sender is inside the per-sender limit.
+    """dc_cli.on for commands: the handler runs only while the sender is inside the per-sender limit and,
+    in a group, is a member of it.
     The decorated function is returned unchanged, so code and tests that call it directly are not limited."""
     decorator = _register_hook(event_filter)
     if not isinstance(getattr(event_filter, "command", None), str):
@@ -223,6 +231,11 @@ BOUNCE_COOLDOWN_SECONDS = 60   # 1 minute for general commands (/bounce, /top, /
 SEARCH_COOLDOWN_SECONDS = 10   # 10 seconds for /search command
 CMPING_COOLDOWN_SECONDS = 15   # 15 seconds for /cmping command
 SLAP_COOLDOWN_SECONDS = 15     # 15 seconds for /slap command
+ME_COOLDOWN_SECONDS = 5        # /me, per chat
+ME_MAX_TEXT = 300              # characters of a /me line
+AWAY_MAX_TEXT = 200            # characters of an /away message
+AWAY_RENOTIFY_SECONDS = 3600   # one person is told about one away user at most once in this time
+AWAY_NOTICES_PER_HOUR = 10     # ... and gets at most this many away notices an hour, about anybody
 STICKER_COOLDOWN_SECONDS = 5   # 5 seconds for /sticker commands
 STICKER_NOBG_COOLDOWN_SECONDS = 15 # 15 seconds for /stickernobg commands
 CMLIST_COOLDOWN_SECONDS = int(os.environ.get("CMLIST_COOLDOWN_SECONDS", "30"))  # /cmpinglist and /cmcallstatus, per chat
@@ -281,6 +294,7 @@ CATALOG_MAX_PER_WEEK = int(os.environ.get("CATALOG_MAX_PER_WEEK", "5"))
 CATALOG_MAX_PENDING_TOTAL = int(os.environ.get("CATALOG_MAX_PENDING_TOTAL", "50"))
 # Distinct reporters (each at least CATALOG_MIN_AGE_DAYS old) that hide a listed entry until review
 CATALOG_REPORT_THRESHOLD = int(os.environ.get("CATALOG_REPORT_THRESHOLD", "3"))
+CATALOG_MAX_REPORTS_PER_DAY = 5  # reports one person (key) may send in a day, over all entries
 # A match never rejects by itself: it only stops auto-approval and is shown to the admin
 CATALOG_STOPWORDS = [
     w.strip().lower()
@@ -331,6 +345,7 @@ MEET_MAX_ROOMS_PER_USER = int(os.environ.get("MEET_MAX_ROOMS_PER_USER", "1"))
 # and how far it drops while someone talks
 MEET_MUSIC_VOLUME = float(os.environ.get("MEET_MUSIC_VOLUME", "0.35"))
 MEET_MUSIC_DUCK = float(os.environ.get("MEET_MUSIC_DUCK", "0.3"))
+PLAY_MAX_BYTES = 100 * 1024 * 1024  # largest file /play decodes
 
 # Call monitoring between relays (cmcall), the call-side twin of the cmping monitor
 CMCALL_MONITOR_INTERVAL = int(os.environ.get("CMCALL_MONITOR_INTERVAL", "3600"))  # 0 disables

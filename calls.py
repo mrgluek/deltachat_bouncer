@@ -590,10 +590,14 @@ def run_cmcall(servers: list[str], duration: int = 6, timeout: int = 240) -> dic
         return {"ok": False, "stage": "setup", "error": "cmcall is not installed"}
     try:
         start = proc.stdout.index("{")
-        return json.loads(proc.stdout[start:])
+        result = json.loads(proc.stdout[start:])
     except (ValueError, json.JSONDecodeError):
         tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or ["no output"]
-        return {"ok": False, "stage": "setup", "error": f"cmcall exit {proc.returncode}: {tail[0]}"}
+        result = {"ok": False, "stage": "setup", "error": f"cmcall exit {proc.returncode}: {tail[0]}"}
+    # the text comes from relays and tools and goes into alerts and public status commands
+    if isinstance(result, dict) and result.get("error"):
+        result["error"] = dc_helpers.safe_error_text(result["error"])
+    return result
 
 
 def bg_cmcall_worker(bot, accid, chat_id, msg_id, s1, s2):

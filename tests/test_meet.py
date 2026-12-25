@@ -984,7 +984,7 @@ class TestRadioCommands(_Base):
         self.assertIn("reply /play to an audio or video message", mock_send.call_args[0][3])
         files = {700: {"path": clip, "filename": "clip.mp4"}, 701: {"path": note, "filename": "note.txt"}}
         self.bot.rpc.get_message.side_effect = lambda accid, mid: MagicMock(id=mid)
-        with patch("meet.dc_helpers._get_msg_file_info", side_effect=lambda bot, accid, msg: files.get(msg.id)):
+        with patch("meet.dc_helpers._get_msg_file_info", side_effect=lambda bot, accid, msg, max_bytes=None: files.get(msg.id)):
             meet.play_command(self.bot, 1, self._msg("/play", quote={"message_id": 701}))
             self._run_threads()
             self.assertIn("no sound I can play", mock_send.call_args[0][3])

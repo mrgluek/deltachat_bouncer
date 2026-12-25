@@ -115,6 +115,13 @@ def run_cmping(cmping_path, src, dst, count, timeout=60, both=False):
     (two with `both`), and whether cmping stopped before pinging (profiles could not be
     set up or did not come online), i.e. the error is about a relay, not a direction.
     When the output is not JSON (killed, crashed) the text is parsed as before."""
+    results, setup_error = _run_cmping(cmping_path, src, dst, count, timeout, both)
+    # the text comes from relays and tools and goes into alerts and public status commands
+    return [dict(r, error=dc_helpers.safe_error_text(r["error"])) if r.get("error") else r
+            for r in results], setup_error
+
+
+def _run_cmping(cmping_path, src, dst, count, timeout, both):
     n = 2 if both else 1
     try:
         stdout, stderr, rc = _run_cmping_subprocess(

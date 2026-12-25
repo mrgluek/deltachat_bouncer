@@ -29,3 +29,7 @@ README.md
 CONTEXT.md
 # update.sh: the commit of the last successful build
 .deployed
+# written by cron jobs that redirect update.sh's output
+*.log
+*.log.*
+nohup.out

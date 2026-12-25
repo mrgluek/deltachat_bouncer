@@ -70,6 +70,8 @@ def patched(session, signed=False):
     activitypub._failed_fetches.clear()
     activitypub._last_fetch_status.clear()
     activitypub._remote_actor_cache.clear()
+    activitypub._host_failures.clear()
+    activitypub._host_slots.clear()
     activitypub._fetch_semaphore = None
     if not signed:
         return (patch.object(activitypub, "_http_session", session),

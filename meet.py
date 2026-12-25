@@ -1229,7 +1229,10 @@ def _play_and_report(bot, accid, msg, manager, room, target) -> None:
         dc_helpers._react(bot, accid, msg.id, "❌")
         dc_helpers._send(bot, accid, msg.chat_id, text)
 
-    info = dc_helpers._get_msg_file_info(bot, accid, target)  # downloads it if needed
+    info = dc_helpers._get_msg_file_info(bot, accid, target, max_bytes=config.PLAY_MAX_BYTES)  # downloads it if needed
+    if info and info.get("skipped"):
+        fail(f"❌ That file is too large to play (maximum {config.PLAY_MAX_BYTES // (1024 * 1024)} MB).")
+        return
     if not info:
         fail("❌ That message has no file I could download.")
         return

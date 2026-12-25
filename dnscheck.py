@@ -57,6 +57,7 @@ DKIM_SELECTORS = ("opendkim", "default", "dkim", "mail", "selector1", "selector2
 SRV_SERVICES = (("_submission._tcp", 587), ("_submissions._tcp", 465),
                 ("_imap._tcp", 143), ("_imaps._tcp", 993))
 MTA_STS_MAX_BYTES = 64 * 1024
+MTA_STS_DEADLINE = 10  # seconds for connect, TLS, headers and body together
 
 USAGE = (
     "Usage (like dig; `/dig` works too):\n"
@@ -372,7 +373,21 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
 
     def connect(self):
         sock = socket.create_connection((self._ip, 443), self.timeout)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        # the handshake after self.sock is set, so that the deadline can end it too
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host, do_handshake_on_connect=False)
+        self.sock.do_handshake()
+
+
+def _cut(conn, expired: threading.Event):
+    """The deadline passed: ends whatever the fetch waits for. The timeout of a socket is per read, so a
+    server sending a byte every few seconds never reaches it."""
+    expired.set()
+    sock = conn.sock
+    if sock is not None:
+        try:
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
+        except OSError:
+            pass
 
 
 def fetch_mta_sts_policy(domain: str, sysres) -> tuple[dict | None, str | None]:
@@ -384,16 +399,28 @@ def fetch_mta_sts_policy(domain: str, sysres) -> tuple[dict | None, str | None]:
         return None, f"{host} does not resolve"
     if not all(is_public_ip(ip) for ip in ips):
         return None, f"{host} resolves to a private address"
+    expired = threading.Event()
+    conn = watchdog = None
+    too_slow = f"could not fetch the policy: no answer within {MTA_STS_DEADLINE:g} s"
     try:
-        conn = _PinnedHTTPS(host, ips[0].compressed, timeout=10)
+        conn = _PinnedHTTPS(host, ips[0].compressed, timeout=MTA_STS_DEADLINE)
+        watchdog = threading.Timer(MTA_STS_DEADLINE, _cut, (conn, expired))
+        watchdog.daemon = True
+        watchdog.start()
         conn.request("GET", "/.well-known/mta-sts.txt", headers={"User-Agent": f"BouncerBot/{config.VERSION}"})
         resp = conn.getresponse()
         body = resp.read(MTA_STS_MAX_BYTES + 1)
-        conn.close()
     except ssl.SSLCertVerificationError as e:
         return None, f"TLS certificate of {host} is not valid: {e.verify_message}"
     except Exception as e:
-        return None, f"could not fetch the policy: {e}"
+        return None, too_slow if expired.is_set() else f"could not fetch the policy: {e}"
+    finally:
+        if watchdog is not None:
+            watchdog.cancel()
+        if conn is not None:
+            conn.close()
+    if expired.is_set():  # what was read is cut off
+        return None, too_slow
     if resp.status != 200:  # redirects are not allowed for MTA-STS (RFC 8461)
         return None, f"policy URL answered HTTP {resp.status}"
     if len(body) > MTA_STS_MAX_BYTES:

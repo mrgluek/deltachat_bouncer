@@ -211,10 +211,10 @@ def _review_card(kind, item, submitter_text, age_days, flags, notes, extra_lines
     if header is None:
         header = (f"🆗 Auto-approved {what} submission #{cid}" if auto
                   else f"📥 New {what} submission #{cid}")
-    desc = (item.get("description") or "").strip()
-    if len(desc) > 300:
-        desc = desc[:300] + "..."
-    lines = [header, f"**{item.get('name') or '?'}**" + (f" — {desc}" if desc else "")]
+    desc = dc_helpers.quote_untrusted(item.get("description"), 300)
+    name = dc_helpers.quote_untrusted(item.get('name'), 80) or '?'
+    submitter_text = dc_helpers.quote_untrusted(submitter_text, 120)
+    lines = [header, f"**{name}**" + (f" — {desc}" if desc else "")]
     lines.append(f"From: {dc_helpers._get_contact_age_indicator(item.get('submitted_by') or 0)} "
                  f"{submitter_text}, known for {age_days:.0f} day(s)")
     lines.extend(extra_lines)
@@ -301,6 +301,13 @@ def is_link_owner(bot, accid, qr_info: dict, contact_id: int) -> bool:
     return False
 
 
+def _chat_ids(bot, accid) -> set:
+    """Every chat the bot has, archived ones included. Raises when the core cannot tell."""
+    ids = set(bot.rpc.get_chatlist_entries(accid, None, None, None))
+    ids.update(bot.rpc.get_chatlist_entries(accid, 1, None, None))  # DC_GCL_ARCHIVED_ONLY
+    return ids
+
+
 def submit_channel(bot, accid, msg, url: str, qr_info: dict, chat_name: str):
     """/dchanneladd by a non-admin. The link kind and duplicates are already checked."""
     kind = str((qr_info or {}).get("kind", "")).lower()
@@ -336,6 +343,7 @@ def _channel_submission_worker(bot, accid, reply_chat_id, submitter_id, submitte
     import channels  # channels imports this module
 
     try:
+        chats_before = _chat_ids(bot, accid)
         joined_chat_id = bot.rpc.secure_join(accid, url)
         if not isinstance(joined_chat_id, int) or joined_chat_id <= 0:
             dc_helpers._send(bot, accid, reply_chat_id, "❌ Could not join this channel.")
@@ -346,6 +354,20 @@ def _channel_submission_worker(bot, accid, reply_chat_id, submitter_id, submitte
         if str(chat_type) == "Single":
             dc_helpers._send(bot, accid, reply_chat_id, "❌ The link opened a private chat, not a channel.")
             return
+
+        # A chat the bot is a member of already (a group it moderates, say) is not a submission: filed as
+        # one, rejecting it would make the bot leave that chat. A new join is not a member yet here, or is
+        # not in the list of before. A removed broadcast channel is the exception: the bot only follows it.
+        removed = database.get_catalog_channel_by_chat_id(joined_chat_id, include_deleted=True)
+        removed = removed if removed and removed.get("is_deleted") else None
+        followed_only = bool(removed) and not removed.get("is_group") and str(chat_type) != "Group"
+        if database.get_catalog_chat_by_chat_id(joined_chat_id) or (
+                not followed_only and joined_chat_id in chats_before
+                and channels._self_in_chat(bot, accid, joined_chat_id)):
+            if not database.get_catalog_channel_by_chat_id(joined_chat_id):
+                dc_helpers._send(bot, accid, reply_chat_id,
+                                 f"ℹ️ I am in **{c_name}** already, it cannot be submitted as a channel.")
+                return
 
         # The bot may already follow this channel under another link: never touch that entry.
         existing = database.get_catalog_channel_by_chat_id(joined_chat_id)
@@ -358,6 +380,10 @@ def _channel_submission_worker(bot, accid, reply_chat_id, submitter_id, submitte
 
         joined = channels._wait_for_join(bot, accid, joined_chat_id, channels.JOIN_QUICK_WAIT, 1.0)
         description = channels._channel_description(bot, accid, joined_chat_id, chat_type)
+        if removed:
+            # A removed entry submitted again: its old, published address must not serve it before the review
+            database.rotate_channel_token(joined_chat_id)
+            web.routes.invalidate_channel_cache(chat_id=joined_chat_id, token=removed.get("token"))
         token = database.add_catalog_channel(joined_chat_id, c_name, description, 0, url, is_public=0)
         # A group is mirrored to the web only when the bot admin turns it on (/dchannelweb<ID>on), whoever
         # sent the link: one member's link is not the group's consent. Nothing is read from it before that.
@@ -422,7 +448,9 @@ def _approved_channel_text(catalog_id, name, token, web_on) -> str:
 def discard_channel(bot, accid, channel: dict):
     """Leave a rejected channel and delete everything cached about it."""
     chat_id = channel["chat_id"]
-    for fn in ("leave_group", "delete_chat"):
+    # A chat the bot moderates or lists as a group is never left because a channel entry is rejected
+    keep = bool(database.get_catalog_chat_by_chat_id(chat_id)) or database.get_chat_autokick(chat_id) > 0
+    for fn in () if keep else ("leave_group", "delete_chat"):
         try:
             getattr(bot.rpc, fn)(accid, chat_id)
         except Exception as e:
@@ -448,7 +476,7 @@ def approve(bot, accid, kind, catalog_id) -> str:
         return "❌ Not found in the catalog."
     if (item.get("status") or "approved") != "pending":
         return "ℹ️ This entry is not waiting for review."
-    database.clear_catalog_reports(kind, catalog_id)
+    database.dismiss_catalog_reports(kind, catalog_id)
     database.decide_catalog_submission(kind, catalog_id, "approved")
     if kind == KIND_CHAT:
         database.set_catalog_chat_status(catalog_id, "approved")
@@ -520,23 +548,30 @@ def report(bot, accid, kind, catalog_id, reporter_id, reason: str) -> str:
         return "❌ Not found in the catalog."
     if contact_age_days(reporter_id) < config.CATALOG_MIN_AGE_DAYS:
         return "ℹ️ Thank you. Reports from new contacts are not accepted yet, please try again in a few days."
-    if not database.add_catalog_report(kind, catalog_id, reporter_id, reason or None):
+    key = dc_helpers.sender_key(bot, accid, reporter_id)
+    if not state._report_buckets.allow(key):
+        return "ℹ️ You have sent several reports today. Please try again tomorrow."
+    fingerprint = None if key.startswith("id:") else key
+    if not database.add_catalog_report(kind, catalog_id, reporter_id, reason or None, fingerprint):
         return "ℹ️ You have already reported this entry."
 
     cmd = "chat" if kind == KIND_CHAT else "dchannel"
     reporter_text, _ = _contact_label(bot, accid, reporter_id)
     reports = database.get_catalog_reports(kind, catalog_id)
-    reason_text = f": {reason}" if reason else ""
+    reason_text = f": {dc_helpers.quote_untrusted(reason, 300)}" if reason else ""
+    name = dc_helpers.quote_untrusted(item['name'], 80)
+    reporter_text = dc_helpers.quote_untrusted(reporter_text, 120)
     if len(reports) >= config.CATALOG_REPORT_THRESHOLD:
         # Hidden, not removed: a few colluding accounts must not be able to delete an entry.
         if kind == KIND_CHAT:
             database.set_catalog_chat_status(catalog_id, "pending")
         else:
-            database.set_catalog_channel_status(catalog_id, "pending")
+            database.set_catalog_channel_status(catalog_id, "pending", reported=True)
             web.routes.invalidate_channel_cache(chat_id=item["chat_id"], token=item.get("token"))
-        lines = [f"🚩 **{item['name']}** (/{cmd}{catalog_id}) is hidden after {len(reports)} reports:"]
+        lines = [f"🚩 **{name}** (/{cmd}{catalog_id}) is hidden after {len(reports)} reports:"]
         for r in reports[:10]:
-            lines.append(f"• {_contact_label(bot, accid, r['reporter_id'])[0]}: {r.get('reason') or '—'}")
+            lines.append(f"• {dc_helpers.quote_untrusted(_contact_label(bot, accid, r['reporter_id'])[0], 120)}: "
+                         f"{dc_helpers.quote_untrusted(r.get('reason'), 300) or '—'}")
         lines.append(f"\nKeep listed: /{cmd}approve{catalog_id}   Remove: /{cmd}reject{catalog_id} [reason]")
         if item.get("submitted_by"):
             lines.append(f"Remove + ban submitter: /{cmd}ban{catalog_id}")
@@ -546,7 +581,7 @@ def report(bot, accid, kind, catalog_id, reporter_id, reason: str) -> str:
         _notify_admin(bot, accid, "\n".join(lines))
     else:
         _notify_admin(bot, accid, f"🚩 Report {len(reports)}/{config.CATALOG_REPORT_THRESHOLD} for "
-                                  f"**{item['name']}** (/{cmd}{catalog_id}) by {reporter_text}{reason_text}")
+                                  f"**{name}** (/{cmd}{catalog_id}) by {reporter_text}{reason_text}")
     return "✅ Thank you, the report was sent to the bot admin."
 
 
@@ -606,7 +641,8 @@ def catalogqueue_command(bot, accid, event):
     for it in items:
         cmd = "chat" if it["kind"] == KIND_CHAT else "dchannel"
         who = _contact_label(bot, accid, it["submitted_by"])[0] if it.get("submitted_by") else "reported entry"
-        lines.append(f"• {it['kind']} #{it['id']} **{it['name']}** — {who}\n"
+        lines.append(f"• {it['kind']} #{it['id']} **{dc_helpers.quote_untrusted(it['name'], 80)}** — "
+                     f"{dc_helpers.quote_untrusted(who, 120)}\n"
                      f"  /{cmd}approve{it['id']}  /{cmd}reject{it['id']}")
     lines.append(f"\n{state_line}")
     dc_helpers._send(bot, accid, msg.chat_id, "\n".join(lines))

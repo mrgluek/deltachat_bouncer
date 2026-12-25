@@ -230,6 +230,8 @@ def handle_mention(bot, accid, msg) -> bool:
     # Reserve the cooldown before any lookup: a nick that fits nobody, an ambiguous one or a person
     # without recent messages used to cost the full member and message scan again with every message
     state._mention_anti_spam[key] = now
+    if not dc_helpers.is_current_member(bot, accid, msg.chat_id, msg.from_id):
+        return False  # the bot resends the text under the sender's name: members only
 
     members = dc_helpers.get_chat_members(bot, accid, msg.chat_id)
     if members is None:
