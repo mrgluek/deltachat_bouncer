@@ -465,6 +465,11 @@ def private_command(bot, accid, event):
 
     is_private = 1 if arg == "on" else 0
     database.update_catalog_chat_privacy(msg.chat_id, is_private)
+    if is_private and not catalog_chat.get('is_private'):
+        # Links handed out while the chat was public must not let anybody in without approval. Only on the
+        # switch: sent again, it would cancel the single-use link of an approval that is still open.
+        dc_helpers.withdraw_invite_link(bot, accid, msg.chat_id)
+        database.update_catalog_chat_invite_link(msg.chat_id, None, None)
     status_str = "private (by request)" if is_private else "public"
     dc_helpers._send(bot, accid, msg.chat_id, f"✅ Chat is now {status_str}.")
 

@@ -353,27 +353,12 @@ def verify_http_signature(method: str, path: str, headers: dict, body: bytes,
         public_key.verify(sig_bytes, signing_string, padding.PKCS1v15(), hash_algo)
         return True
 
+    # One format per request. There is no second try with other parameters of the same header: the
+    # coverage check above and the replay cache saw only the ones verified here.
     try:
         if sig_info.get("format") == "rfc9421":
-            try:
-                return _verify_rfc9421(sig_info)
-            except Exception as e:
-                logger.debug(f"RFC 9421 signature verify error: {e}")
-                # Fallback to Cavage if Cavage is also present in headers
-                sig_header = headers_lower.get('signature', '')
-                if 'keyid=' in sig_header.lower():
-                    cavage_info = {
-                        "format": "cavage",
-                        "raw_dict": parse_signature_header(sig_header)
-                    }
-                    cavage_info["key_id"] = cavage_info["raw_dict"].get("keyId")
-                    cavage_info["headers"] = cavage_info["raw_dict"].get("headers", "date").split(" ")
-                    cavage_info["signature_b64"] = cavage_info["raw_dict"].get("signature")
-                    cavage_info["algorithm"] = cavage_info["raw_dict"].get("algorithm", "rsa-sha256")
-                    return _verify_cavage(cavage_info)
-                return False
-        else:
-            return _verify_cavage(sig_info)
+            return _verify_rfc9421(sig_info)
+        return _verify_cavage(sig_info)
     except Exception as e:
         logger.debug(f"HTTP signature verification failed: {e}")
         return False
@@ -598,7 +583,14 @@ def _get_fetch_semaphore():
     return _fetch_semaphore
 
 
+_ACTIVITY_TYPES = ("application/activity+json", "application/ld+json")
+
+
 async def _read_remote_json(response):
+    # Actor and key documents are served with an ActivityPub content type
+    content_type = getattr(response, "content_type", None)
+    if isinstance(content_type, str) and content_type.lower() not in _ACTIVITY_TYPES:
+        raise ValueError(f"Not an ActivityPub document: {content_type[:60]}")
     data = bytearray()
     async for chunk in response.content.iter_chunked(16384):
         data.extend(chunk)
@@ -766,7 +758,10 @@ REMOTE_ACTOR_CACHE_TTL = 3600  # 1 hour
 
 def _get_default_signing_info() -> tuple[str, str] | None:
     try:
-        channels = database.get_all_catalog_channels(include_deleted=False)
+        # The key id of a signed request names the channel's web address, so the other server learns it:
+        # only a channel that is listed and on the web anyway, never an unlisted or a pending one
+        channels = [c for c in database.get_all_catalog_channels(public_only=True, web_only=True)
+                    if (c.get('status') or 'approved') == 'approved' and c.get('token')]
         if not channels:
             return None
         token = channels[0]['token']
@@ -799,6 +794,62 @@ def is_safe_url(url: str) -> tuple[bool, str]:
     except (ValueError, TypeError) as e:
         return False, f"Invalid URL: {e}"
     return True, "OK"
+
+
+def url_netloc(url) -> str | None:
+    """Host[:port] of a URL in lower case; None when it cannot be parsed."""
+    try:
+        return urlparse(url).netloc.lower()
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def is_own_inbox(inbox_url, actor_netloc) -> bool:
+    """A safe inbox URL on the actor's own host."""
+    return (isinstance(inbox_url, str) and bool(actor_netloc) and is_safe_url(inbox_url)[0]
+            and url_netloc(inbox_url) == actor_netloc)
+
+
+def _hostname_of(url: str) -> str:
+    try:
+        return (urlparse(url).hostname or "").rstrip(".")
+    except ValueError:
+        return ""
+
+
+def _registered_domain(host: str, rules) -> str:
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+    import whoislookup
+    return whoislookup.registered_domain(host, rules) or host
+
+
+_psl_tried_at = 0.0  # a list that cannot be downloaded is not asked for with every Follow
+
+
+async def site_of(url: str) -> str:
+    """The registered domain of a URL's host (a.evil.example and evil.example:8443 are one), by the Public
+    Suffix List /whois uses, loaded off the event loop."""
+    global _psl_tried_at
+    import state
+    import whoislookup
+    if state._whois_psl or time.time() - _psl_tried_at > 3600:
+        _psl_tried_at = time.time()
+        rules = await asyncio.to_thread(whoislookup._load_psl)
+    else:
+        rules = None
+    return _registered_domain(_hostname_of(url), rules)
+
+
+def _fetch_site(url: str) -> str:
+    """site_of() for the fetch limits, with the list only if it is loaded already (the last two labels
+    otherwise): the limits must not start a download."""
+    import state
+    loaded = state._whois_psl
+    return _registered_domain(_hostname_of(url), loaded[1] if loaded else None)
 
 
 def _signature_covers_request(method, headers, body, info):
@@ -974,6 +1025,29 @@ def _cached_failure_status(actor_id: str) -> int | None:
     return hit[1] if hit else None
 
 
+# Inbox requests name the host the bot fetches from, and there are 8 fetch slots. One site gets at most
+# AP_FETCH_PER_HOST of them, and one that did not answer (timeout, connection error)
+# AP_HOST_FAILURES_BEFORE_PAUSE times in a row is left alone for AP_HOST_PAUSE_SECONDS.
+AP_FETCH_PER_HOST = 2
+AP_HOST_FAILURES_BEFORE_PAUSE = 3
+AP_HOST_PAUSE_SECONDS = 30
+_host_failures = TTLCache(max_entries=2048)  # site -> (expires_at, failures in a row)
+_host_slots: dict = {}  # site -> [semaphore, users]; an idle entry is dropped
+
+
+def _host_paused(site: str) -> bool:
+    hit = _host_failures.get(site)
+    return bool(hit) and hit[1] >= AP_HOST_FAILURES_BEFORE_PAUSE
+
+
+def _note_host_result(site: str, answered: bool):
+    if answered:
+        _host_failures.pop(site, None)
+        return
+    hit = _host_failures.get(site)
+    _host_failures[site] = (time.time() + AP_HOST_PAUSE_SECONDS, (hit[1] if hit else 0) + 1)
+
+
 async def fetch_remote_actor(actor_id: str, use_cache: bool = True,
                              sign_as_token: str | None = None,
                              base_url: str | None = None) -> dict | None:
@@ -985,8 +1059,25 @@ async def fetch_remote_actor(actor_id: str, use_cache: bool = True,
     # The status below must be the answer to this very request, not one left from an earlier fetch
     _last_fetch_status.pop(actor_id, None)
     _last_fetch_status.pop(actor_id.split('#')[0], None)
-    async with _get_fetch_semaphore():
-        data = await _fetch_remote_actor(actor_id, use_cache, sign_as_token, base_url)
+    if use_cache:
+        cached = _remote_actor_cache.get(actor_id)
+        if cached and time.time() < cached[0]:
+            return cached[1]
+    site = _fetch_site(actor_id)
+    if _host_paused(site):
+        return None
+    slot = _host_slots.setdefault(site, [asyncio.Semaphore(AP_FETCH_PER_HOST), 0])
+    slot[1] += 1
+    try:
+        async with slot[0]:
+            if _host_paused(site):  # the requests before this one found it dead
+                return None
+            async with _get_fetch_semaphore():
+                data = await _fetch_remote_actor(actor_id, use_cache, sign_as_token, base_url)
+    finally:
+        slot[1] -= 1
+        if not slot[1]:
+            _host_slots.pop(site, None)
     if data is None and use_cache and AP_FAILED_FETCH_TTL > 0:
         status = get_last_fetch_status(actor_id)
         if status in DEFINITIVE_FAILURE_STATUSES:
@@ -1028,6 +1119,7 @@ async def _fetch_remote_actor(actor_id: str, use_cache: bool = True,
     try:
         async with _http_session.get(actor_id, headers=headers, timeout=_aiohttp.ClientTimeout(total=10), allow_redirects=False) as resp:
             fetch_url = actor_id.split('#')[0]
+            _note_host_result(_fetch_site(actor_id), True)
             _last_fetch_status[actor_id] = (time.time() + 3600, resp.status)
             _last_fetch_status[fetch_url] = (time.time() + 3600, resp.status)
 
@@ -1075,7 +1167,33 @@ async def _fetch_remote_actor(actor_id: str, use_cache: bool = True,
             return actor_data
     except Exception as e:
         logger.warning(f"Error fetching remote actor {actor_id}: {e}")
+        no_answer = isinstance(e, (OSError, asyncio.TimeoutError)) or (
+            _aiohttp is not None and isinstance(e, _aiohttp.ClientConnectionError))
+        if no_answer:
+            _note_host_result(_fetch_site(actor_id), False)
         return None
+
+
+def _pem_body(pem) -> str:
+    return "".join(pem.split()) if isinstance(pem, str) else ""
+
+
+async def actor_confirms_key(key_id: str, public_key_pem: str, actor: str,
+                             sign_as_token: str | None = None, base_url: str | None = None) -> bool:
+    """A key read from the actor's own document is the actor's. A key from another URL (GoToSocial's
+    /main-key, say) counts only when the actor's document lists it too: the "owner" of a key document
+    alone does not say that."""
+    def address(url):
+        return url.split('#')[0].rstrip('/')
+
+    if key_id and address(key_id) == address(actor):
+        return True
+    doc = await fetch_remote_actor(actor.split('#')[0], sign_as_token=sign_as_token, base_url=base_url)
+    if not isinstance(doc, dict) or not isinstance(doc.get("id"), str) or address(doc["id"]) != address(actor):
+        return False
+    keys = doc.get("publicKey")
+    return any(isinstance(k, dict) and _pem_body(k.get("publicKeyPem")) == _pem_body(public_key_pem)
+               for k in (keys if isinstance(keys, list) else [keys]))
 
 
 def delete_targets_actor(actor_id: str, deleted_object=None) -> bool:

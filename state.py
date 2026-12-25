@@ -11,7 +11,9 @@ are safe either way, but we use `state.<name>` consistently for clarity.
 import os
 import threading
 
+import config
 import database
+import ratelimit
 from ttl_cache import TTLCache
 
 dc_bot_instance = None
@@ -34,6 +36,11 @@ _command_pending: dict[str, int] = {}
 _sender_pending: dict[tuple, int] = {}  # (queue name, sender id) -> jobs waiting + running
 _chat_slap_anti_spam: dict[int, float] = {}
 _mention_anti_spam: dict[tuple[int, int], float] = {}  # keyed by (chat id, sender id)
+_chat_me_anti_spam: dict[int, float] = {}
+_report_buckets = ratelimit.SenderBuckets(config.CATALOG_MAX_REPORTS_PER_DAY / 1440.0, config.CATALOG_MAX_REPORTS_PER_DAY)
+# Away notices are private messages from the bot: per (recipient key, away user key) and per recipient key
+_away_pair_buckets = ratelimit.SenderBuckets(60.0 / config.AWAY_RENOTIFY_SECONDS, 1)
+_away_recipient_buckets = ratelimit.SenderBuckets(config.AWAY_NOTICES_PER_HOUR / 60.0, config.AWAY_NOTICES_PER_HOUR)
 _chat_sticker_anti_spam: dict[int, float] = {}
 _chat_stickernobg_anti_spam: dict[int, float] = {}
 _rembg_global_lock = threading.Lock()

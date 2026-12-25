@@ -110,6 +110,8 @@ async def handle_ap_inbox(request):
         activity = json.loads(body.decode("utf-8"))
     except Exception:
         return web.Response(status=400, text="Invalid JSON body")
+    if not isinstance(activity, dict):
+        return web.Response(status=400, text="Activity must be a JSON object")
 
     base_url = security._get_base_url(request)
 
@@ -147,8 +149,10 @@ async def handle_ap_inbox(request):
     if not isinstance(activity_actor, str) or not activity_actor:
         return web.Response(status=401, text="Missing activity actor")
     if key_id:
-        actor_host = urllib.parse.urlparse(activity_actor).netloc.lower()
-        key_host = urllib.parse.urlparse(key_id).netloc.lower()
+        actor_host = activitypub.url_netloc(activity_actor)
+        key_host = activitypub.url_netloc(key_id)
+        if actor_host is None or key_host is None:
+            return web.Response(status=401, text="Invalid actor or keyId URL")
         if actor_host and key_host and actor_host != key_host:
             config.logger.warning(f"AP signature KeyId/Actor origin mismatch: key_id={key_id}, actor={activity_actor}")
             return web.Response(status=401, text="KeyId and actor origin mismatch")
@@ -184,6 +188,12 @@ async def handle_ap_inbox(request):
         )
         return web.Response(status=401, text="Key owner does not match activity actor")
 
+    # ... and the actor's own document must list it: a key file elsewhere on the host is not enough
+    if not await activitypub.actor_confirms_key(key_id, pub_pem, activity_actor, sign_as_token=token,
+                                                base_url=base_url):
+        config.logger.warning(f"AP signature key is not listed by the actor: key_id={key_id}, actor={activity_actor}")
+        return web.Response(status=401, text="Actor does not list this key")
+
     req_path = getattr(request, 'raw_path', None) or getattr(request, 'path_qs', None) or request.path
     target_uri = f"{base_url.rstrip('/')}{req_path}" if base_url else str(request.url)
     if not activitypub.verify_http_signature(request.method, req_path, req_headers, body, pub_pem, target_uri=target_uri):
@@ -193,12 +203,22 @@ async def handle_ap_inbox(request):
     actor_url = f"{base_url}/c/{token}" if token else ""
 
     if act_type == "Follow":
-        follower_id = activity.get("actor")
-        if follower_id and token:
+        follower_id = activity_actor
+        if token:
             follower_actor = await activitypub.fetch_remote_actor(follower_id, sign_as_token=token, base_url=base_url)
-            if follower_actor:
+            if isinstance(follower_actor, dict):
+                # Both inboxes must be on the actor's own host, checked before anything is stored: a stored
+                # inbox gets every post of the channel from this server
+                follower_host = activitypub.url_netloc(follower_id)
                 inbox = follower_actor.get("inbox")
-                shared_inbox = follower_actor.get("endpoints", {}).get("sharedInbox") if isinstance(follower_actor.get("endpoints"), dict) else None
+                endpoints = follower_actor.get("endpoints")
+                shared_inbox = endpoints.get("sharedInbox") if isinstance(endpoints, dict) else None
+                if shared_inbox and not activitypub.is_own_inbox(shared_inbox, follower_host):
+                    config.logger.warning(f"AP: shared inbox of {follower_id} is not on its host, not used")
+                    shared_inbox = None
+                if inbox and not activitypub.is_own_inbox(inbox, follower_host):
+                    config.logger.warning(f"AP: inbox of {follower_id} is not on its host, Follow not stored")
+                    return web.Response(status=202, text="Accepted")
                 if inbox or shared_inbox:
                     follower_pk = None
                     pk_obj = follower_actor.get("publicKey")
@@ -212,13 +232,13 @@ async def handle_ap_inbox(request):
                     # Caps (audit #5): a channel takes at most AP_MAX_FOLLOWERS_PER_CHANNEL followers and at
                     # most AP_MAX_FOLLOWERS_PER_HOST from one host; a follower already stored may refresh
                     if not database.has_ap_follower(token, follower_id):
-                        follower_host = urllib.parse.urlparse(follower_id).netloc.lower()
+                        follower_site = await activitypub.site_of(follower_id)
                         if database.get_ap_followers_count(token) >= config.AP_MAX_FOLLOWERS_PER_CHANNEL:
                             _warn_cap_once(token, "AP_MAX_FOLLOWERS_PER_CHANNEL", config.AP_MAX_FOLLOWERS_PER_CHANNEL)
                             return web.Response(status=202, text="Accepted")
-                        if database.count_ap_followers_of_host(token, follower_host) >= config.AP_MAX_FOLLOWERS_PER_HOST:
+                        if database.count_ap_followers_of_host(token, follower_site) >= config.AP_MAX_FOLLOWERS_PER_HOST:
                             _warn_cap_once(token, "AP_MAX_FOLLOWERS_PER_HOST", config.AP_MAX_FOLLOWERS_PER_HOST,
-                                           follower_host)
+                                           follower_site)
                             return web.Response(status=202, text="Accepted")
                     database.add_ap_follower(
                         token, follower_id, inbox or shared_inbox, shared_inbox,
@@ -230,16 +250,6 @@ async def handle_ap_inbox(request):
                     accept_act = activitypub.build_accept_follow(actor_url, activity)
                     accept_body = json.dumps(accept_act, ensure_ascii=False).encode("utf-8")
                     target_inbox = inbox or shared_inbox
-
-                    # Security check: validate that target_inbox belongs to the same host as follower_id
-                    follower_host = urllib.parse.urlparse(follower_id).netloc.lower()
-                    inbox_host = urllib.parse.urlparse(target_inbox).netloc.lower()
-                    if not follower_host or not inbox_host or follower_host != inbox_host:
-                        config.logger.warning(
-                            f"AP target inbox host mismatch: follower={follower_id} ({follower_host}) vs "
-                            f"target_inbox={target_inbox} ({inbox_host}). Rejecting delivery to foreign inbox."
-                        )
-                        return web.Response(status=202, text="Accepted")
 
                     async def _accept_and_backfill(t_inbox, a_body, p_pem, k_id, t_token, b_url):
                         await activitypub.deliver_to_inbox(t_inbox, a_body, p_pem, k_id)
@@ -270,15 +280,17 @@ async def handle_ap_inbox(request):
         elif isinstance(obj, str):
             is_undo_follow = True
         if is_undo_follow:
-            follower_id = activity.get("actor")
-            if follower_id and token:
+            follower_id = activity_actor
+            if token:
                 database.remove_ap_follower(token, follower_id)
                 config.logger.info(f"Removed AP follower for channel {token}: {follower_id}")
         return web.Response(status=202, text="Accepted")
 
     elif act_type == "Delete":
-        database.remove_ap_followers_by_actor(activity_actor)
-        config.logger.info(f"Removed deleted AP actor: {activity_actor}")
+        # Only a Delete of the actor itself ends its follows, not the Delete of a post
+        if activitypub.delete_targets_actor(activity_actor, activity.get("object")):
+            database.remove_ap_followers_by_actor(activity_actor)
+            config.logger.info(f"Removed deleted AP actor: {activity_actor}")
         return web.Response(status=202, text="Accepted")
 
     return web.Response(status=202, text="Accepted")

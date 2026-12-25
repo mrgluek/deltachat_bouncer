@@ -23,6 +23,94 @@ from config import logger
 from outbox import outbox, PRIO_ALERT, PRIO_REPLY, PRIO_LOW  # noqa: F401  (priorities for callers)
 
 
+def one_line(text: str, limit: int) -> str:
+    """Text chosen by somebody else, as one line of at most `limit` characters."""
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[:max(0, limit - 1)].rstrip() + "…"
+
+
+# A slash that Delta Chat would show as a tappable command; the slashes of a URL or a path are left alone
+_COMMAND_SLASH_RE = re.compile(r"(?<![\w/:.])/(?=[A-Za-z])")
+
+
+def quote_untrusted(text: str, limit: int) -> str:
+    """Somebody's text inside a notice of the bot: one line, capped, and no tappable command in it."""
+    return _COMMAND_SLASH_RE.sub("\u2215", one_line(text, limit))
+
+
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def safe_error_text(text, limit: int = 300) -> str:
+    """Error text that came from a relay or a tool, before it is stored or shown: one line without control
+    characters, commands, links or Markdown emphasis. Words, addresses and "@" stay (the monitors read them)."""
+    if not isinstance(text, str):
+        text = str(text or "")
+    text = _CONTROL_RE.sub(" ", text[:limit * 4])
+    text = text.replace("://", ": ").replace("*", "").replace("`", "")
+    return quote_untrusted(text, limit)
+
+
+def sender_key(bot, accid, contact_id) -> str:
+    """What limits are counted by: the contact's key fingerprint (one person can have several contacts),
+    the contact id only when the core shows no key. The fingerprint is cached for an hour, a missing one for
+    _NO_KEY_CACHE_SECONDS: this is asked before the limit, for every command."""
+    cache_key = (accid, contact_id)
+    if _cache_get(_no_key_cache, cache_key, bot.rpc, _NO_KEY_CACHE_SECONDS):
+        return f"id:{contact_id}"
+    try:
+        fp = _get_contact_fingerprint(bot, accid, contact_id)
+    except Exception:
+        fp = None
+    if isinstance(fp, str) and fp:
+        return fp
+    _cache_put(_no_key_cache, cache_key, bot.rpc, True)
+    return f"id:{contact_id}"
+
+
+def is_current_member(bot, accid, chat_id, contact_id) -> bool:
+    """Read from the core, not from the member cache: a removed member must not count for another minute."""
+    try:
+        return contact_id in bot.rpc.get_chat_contacts(accid, chat_id)
+    except Exception as e:
+        logger.warning(f"Could not read the members of chat {chat_id}: {e}")
+        return False
+
+
+def withdraw_invite_link(bot, accid, chat_id, link: str | None = None) -> bool:
+    """Withdraws the bot's invite link of a chat (the core keeps one per chat): links handed out before stop
+    working. `link`: a particular one the bot stored, else the current one."""
+    try:
+        link = link or bot.rpc.get_chat_securejoin_qr_code(accid, chat_id)
+        qr_info = bot.rpc.check_qr(accid, link)
+        if qr_info.get("kind") != "withdrawVerifyGroup":
+            return False
+        bot.rpc.set_config_from_qr(accid, link)
+        logger.info(f"Withdrew the invite link of chat {chat_id}")
+        return True
+    except Exception as e:
+        logger.error(f"Failed to withdraw the invite link of chat {chat_id}: {e}")
+        return False
+
+
+def sender_may_command(bot, accid, msg) -> bool:
+    """A command sent into a group counts only from a current member, under their own name."""
+    import moderation  # it imports this module
+    chat_id = getattr(msg, "chat_id", None)
+    if not isinstance(chat_id, int):
+        return True  # not a message of a chat
+    # The type of a chat never changes: cached, so a command in a private chat costs no RPC here
+    chat_type = moderation._chat_type_map(bot, accid, [chat_id]).get(chat_id)
+    if chat_type is None:
+        return False
+    if chat_type != "Group":
+        return True
+    override = getattr(msg, "override_sender_name", None)
+    if isinstance(override, str) and override:
+        return False
+    return is_current_member(bot, accid, chat_id, msg.from_id)
+
+
 def _start_command_worker(bot, accid, msg, command, limit, target, args, react=True):
     """Reserve running + waiting capacity before creating a command thread."""
     with state._command_queue_lock:
@@ -72,6 +160,7 @@ def clear_read_caches():
         _enc_info_cache.clear()
         _membership_cache.clear()
         _fp_cache.clear()
+        _no_key_cache.clear()
 
 
 def _cache_get(cache, key, rpc, ttl):
@@ -447,6 +536,8 @@ def _get_contact_age_indicator(contact_id: int, is_multi_chat: bool = False) -> 
 # ── Admin helpers ──
 
 _fp_cache: dict = {}
+_no_key_cache: dict = {}  # (accid, contact id) without a key, for sender_key() only
+_NO_KEY_CACHE_SECONDS = 60
 _FP_CACHE_SECONDS = 3600
 
 

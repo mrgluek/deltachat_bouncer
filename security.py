@@ -2,6 +2,8 @@
 and media content-type sniffing for the aiohttp channel preview / ActivityPub server.
 """
 import functools
+import ipaddress
+import logging
 import mimetypes
 import os
 import re
@@ -50,23 +52,88 @@ def _get_client_ip(request) -> str:
     return peer_ip
 
 
+# With docker-compose.yml the port is published on the host's loopback, so a proxy on the host reaches the bot
+# from the Docker gateway, which is not a trusted proxy: all clients would share one bucket. With
+# WEB_TRUST_DOCKER_GATEWAY the last X-Forwarded-For address of a request from the gateway picks the bucket
+# (for rate limits only). Whether that proxy really sets the header is not known here, so all of them together
+# still have a limit: GATEWAY_SHARED_FACTOR times that of one client.
+_TRUST_DOCKER_GATEWAY = os.environ.get("WEB_TRUST_DOCKER_GATEWAY", "").strip().lower() in ("1", "true", "yes", "on")
+GATEWAY_SHARED_FACTOR = 10
+_logger = logging.getLogger("bouncer_bot.security")
+_untrusted_forward_warned = False
+
+
+def _default_gateway(route_table: str = "/proc/net/route") -> str | None:
+    """The IPv4 default gateway (the Docker bridge, in a container)."""
+    try:
+        with open(route_table, encoding="ascii") as f:
+            for line in f.readlines()[1:]:
+                fields = line.split()
+                if len(fields) > 2 and fields[1] == "00000000":
+                    return str(ipaddress.ip_address(bytes.fromhex(fields[2])[::-1]))
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+_DOCKER_GATEWAY = _default_gateway() if _TRUST_DOCKER_GATEWAY else None
+
+
+def _address(text: str) -> str | None:
+    try:
+        return str(ipaddress.ip_address(text.strip()))
+    except ValueError:
+        return None
+
+
+def _bucket_address(client_ip: str) -> str:
+    """One IPv6 subscriber has a whole /64: it is one client."""
+    try:
+        ip = ipaddress.ip_address(client_ip)
+    except ValueError:
+        return client_ip
+    if ip.version == 6 and not ip.ipv4_mapped:
+        return str(ipaddress.ip_network((ip, 64), strict=False))
+    return client_ip
+
+
+def _rate_keys(request, bucket: str, max_requests: int) -> list[tuple[str, int]]:
+    """[(bucket key, limit)] that a request counts against."""
+    global _untrusted_forward_warned
+    client_ip = _get_client_ip(request)
+    headers = getattr(request, "headers", None)
+    forwarded = headers.get("X-Forwarded-For") if headers is not None else None
+    if isinstance(forwarded, str) and forwarded and not _peer_is_trusted_proxy(request):
+        if _DOCKER_GATEWAY and client_ip == _DOCKER_GATEWAY:
+            client = _address(forwarded.split(",")[-1])  # the one the proxy added itself
+            if client:
+                return [(f"{bucket}:{_bucket_address(client)}", max_requests),
+                        (f"{bucket}:gateway", max_requests * GATEWAY_SHARED_FACTOR)]
+        elif not _untrusted_forward_warned:
+            _untrusted_forward_warned = True
+            _logger.warning("Web: X-Forwarded-For from a peer that is not a trusted proxy is ignored, so its "
+                            "clients share one rate limit. If it is your reverse proxy, add it to WEB_TRUSTED_PROXIES.")
+    return [(f"{bucket}:{_bucket_address(client_ip)}", max_requests)]
+
+
 def check_rate_limit(request, bucket: str, max_requests: int = 60, window_seconds: int = 60) -> bool:
     """In-memory sliding window rate limiter per client IP and bucket.
     Returns True if allowed, False if limit exceeded.
     """
-    client_ip = _get_client_ip(request)
-    key = f"{bucket}:{client_ip}"
+    keys = _rate_keys(request, bucket, max_requests)
     now = time.time()
     cutoff = now - window_seconds
 
     with _rate_limit_lock:
-        timestamps = _rate_limits.get(key, [])
-        timestamps = [ts for ts in timestamps if ts > cutoff]
-        if len(timestamps) >= max_requests:
+        windows = []
+        for key, limit in keys:
+            timestamps = [ts for ts in _rate_limits.get(key, []) if ts > cutoff]
             _rate_limits[key] = timestamps
-            return False
-        timestamps.append(now)
-        _rate_limits[key] = timestamps
+            if len(timestamps) >= limit:
+                return False
+            windows.append(timestamps)
+        for timestamps in windows:
+            timestamps.append(now)
 
         if len(_rate_limits) > 5000:
             keys_to_del = [k for k, v in _rate_limits.items() if not v or v[-1] <= cutoff]

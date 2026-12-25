@@ -1,4 +1,5 @@
 import contextlib
+import logging
 import os
 import queue
 import secrets
@@ -821,6 +822,35 @@ def init_db():
             )
         ''')
 
+        report_cols = {r[1] for r in cursor.execute("PRAGMA table_info(catalog_reports)")}
+        if "reporter_fp" not in report_cols:
+            cursor.execute("ALTER TABLE catalog_reports ADD COLUMN reporter_fp TEXT")
+        # Reports the admin answered by keeping the entry: they count no more, and their reporters cannot report
+        # it again. A table of their own, so that a version before 2.61.0 does not count them after a rollback.
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS catalog_reports_dismissed (
+                kind TEXT,
+                catalog_id INTEGER,
+                reporter_id INTEGER,
+                reporter_fp TEXT,
+                PRIMARY KEY (kind, catalog_id, reporter_id)
+            )
+        ''')
+        # NULL = no hold. Else the channel was removed and submitted again and waits for approval: the value is
+        # its web mirroring switch from before
+        if "held_web_enabled" not in {r[1] for r in cursor.execute("PRAGMA table_info(catalog_channels)")}:
+            cursor.execute("ALTER TABLE catalog_channels ADD COLUMN held_web_enabled INTEGER")
+        # 1 = hidden after reports. Unlike a new submission waiting for review, a channel without web
+        # mirroring stays off the web while it is hidden.
+        if "reported_hidden" not in {r[1] for r in cursor.execute("PRAGMA table_info(catalog_channels)")}:
+            cursor.execute("ALTER TABLE catalog_channels ADD COLUMN reported_hidden INTEGER DEFAULT 0")
+            cursor.execute("UPDATE catalog_channels SET reported_hidden = 1 WHERE status = 'pending' AND id IN "
+                           "(SELECT catalog_id FROM catalog_reports WHERE kind = 'channel')")
+
+        if not cursor.execute("SELECT 1 FROM config WHERE key = 'ap_foreign_inboxes_dropped'").fetchone():
+            _drop_foreign_ap_inboxes(conn)
+            cursor.execute("INSERT INTO config (key, value) VALUES ('ap_foreign_inboxes_dropped', '1')")
+
         # Contacts banned from submitting (by address: contact ids are per account)
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS catalog_banned_submitters (
@@ -1497,7 +1527,10 @@ def get_or_create_channel_token(chat_id: int) -> str:
                 continue
 
 
-def add_catalog_channel(chat_id: int, name: str, description: str, member_count: int, invite_link: str, token: str = None, is_public: int = 1) -> str:
+def add_catalog_channel(chat_id: int, name: str, description: str, member_count: int, invite_link: str, token: str = None, is_public: int = 1,
+                        hold_address: bool = False) -> str:
+    """hold_address: a user submits a removed channel again. It keeps its web address, keys and followers,
+    and the address serves nothing until the bot admin approves (held_web_enabled keeps the old switch)."""
     with _writer_transaction() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT token FROM catalog_channels WHERE chat_id = ?", (chat_id,))
@@ -1531,9 +1564,13 @@ def add_catalog_channel(chat_id: int, name: str, description: str, member_count:
                 web_enabled=CASE WHEN catalog_channels.is_deleted = 1 THEN 1 ELSE catalog_channels.web_enabled END,
                 submitted_by=CASE WHEN catalog_channels.is_deleted = 1 THEN NULL ELSE catalog_channels.submitted_by END,
                 is_group=CASE WHEN catalog_channels.is_deleted = 1 THEN 0 ELSE catalog_channels.is_group END,
+                reported_hidden=CASE WHEN catalog_channels.is_deleted = 1 THEN 0 ELSE catalog_channels.reported_hidden END,
+                held_web_enabled=CASE WHEN catalog_channels.is_deleted = 0 THEN catalog_channels.held_web_enabled
+                                      WHEN ? THEN COALESCE(catalog_channels.web_enabled, 1) END,
                 is_deleted=0,
                 deleted_at=NULL
-        ''', (chat_id, name, description, member_count, invite_link, token, 1 if is_public else 0))
+        ''', (chat_id, name, description, member_count, invite_link, token, 1 if is_public else 0,
+              1 if hold_address else 0))
         return token
 
 
@@ -1597,12 +1634,23 @@ def remove_catalog_channel(chat_id: int) -> bool:
     """Soft-delete channel so web preview shows a graceful removal notice."""
     with _writer_transaction() as conn:
         cursor = conn.execute(
-            "UPDATE catalog_channels SET is_deleted = 1, deleted_at = ? WHERE chat_id = ?",
+            "UPDATE catalog_channels SET is_deleted = 1, deleted_at = ?, "
+            "web_enabled = COALESCE(held_web_enabled, web_enabled), held_web_enabled = NULL WHERE chat_id = ?",
             (time.time(), chat_id)
         )
         removed = cursor.rowcount > 0
         _remove_channel_media(conn, chat_id)
         return removed
+
+
+def restore_removed_channel(chat_id: int):
+    """A rejected resubmission: the entry is the removed one again, with its web address as it was."""
+    with _writer_transaction() as conn:
+        conn.execute(
+            "UPDATE catalog_channels SET is_deleted = 1, deleted_at = ?, status = 'approved', is_public = 0, "
+            "submitted_by = NULL, web_enabled = COALESCE(held_web_enabled, web_enabled), held_web_enabled = NULL "
+            "WHERE chat_id = ?", (time.time(), chat_id))
+        _remove_channel_media(conn, chat_id)
 
 
 def hard_remove_catalog_channel(chat_id: int) -> bool:
@@ -1624,7 +1672,7 @@ def get_all_catalog_channels(include_deleted: bool = False, public_only: bool = 
     if public_only:
         where.append("is_public = 1")
     if web_only:
-        where.append("COALESCE(web_enabled, 1) = 1")
+        where.append("COALESCE(web_enabled, 1) = 1 AND held_web_enabled IS NULL")
     sql = "SELECT * FROM catalog_channels"
     if where:
         sql += " WHERE " + " AND ".join(where)
@@ -1674,14 +1722,17 @@ def channel_web_visible(channel: dict | None) -> bool:
     """Whether the web preview, RSS and ActivityPub may show this channel.
 
     A channel listed without web mirroring (web_enabled = 0) is hidden, except while
-    it waits for review: the admin checks it through the secret preview link. A group
+    a new submission waits for review: the admin checks it through the secret preview link.
+    A channel hidden after reports (reported_hidden) gets no such preview. A group
     (is_group = 1) has no such exception: its members never agreed to a preview.
     """
     if not channel:
         return False
+    if channel.get("held_web_enabled") is not None:  # submitted again after its removal, not approved yet
+        return False
     if channel.get("web_enabled", 1) in (None, 1):
         return True
-    return channel.get("status") == "pending" and not channel.get("is_group")
+    return channel.get("status") == "pending" and not channel.get("is_group") and not channel.get("reported_hidden")
 
 
 def get_web_channel_by_token(token: str) -> dict | None:
@@ -1730,13 +1781,15 @@ def set_catalog_channel_submission(chat_id: int, submitter_id: int, web_enabled:
         )
 
 
-def set_catalog_channel_status(catalog_id: int, status: str) -> bool:
-    """approved -> listed (is_public = 1); pending -> hidden until review."""
+def set_catalog_channel_status(catalog_id: int, status: str, reported: bool = False) -> bool:
+    """approved -> listed (is_public = 1); pending -> hidden until review. reported: hidden after reports."""
+    approved = 1 if status == "approved" else 0
     with _writer_transaction() as conn:
         cursor = conn.cursor()
         cursor.execute(
-            "UPDATE catalog_channels SET status = ?, is_public = ? WHERE id = ?",
-            (status, 1 if status == "approved" else 0, catalog_id),
+            "UPDATE catalog_channels SET status = ?, is_public = ?, reported_hidden = ?, "
+            "held_web_enabled = CASE WHEN ? THEN NULL ELSE held_web_enabled END WHERE id = ?",
+            (status, approved, 1 if reported else 0, approved, catalog_id),
         )
         return cursor.rowcount > 0
 
@@ -1816,15 +1869,22 @@ def count_catalog_submissions(submitter_id: int = None, since: float = None, pen
         return cursor.fetchone()[0]
 
 
-def add_catalog_report(kind: str, catalog_id: int, reporter_id: int, reason: str) -> bool:
-    """False if this reporter already reported the entry."""
+def add_catalog_report(kind: str, catalog_id: int, reporter_id: int, reason: str, reporter_fp: str = None) -> bool:
+    """False if this reporter (contact, or key fingerprint) already reported the entry."""
     with _writer_transaction() as conn:
         cursor = conn.cursor()
+        for table in ("catalog_reports", "catalog_reports_dismissed"):
+            cursor.execute(
+                f"SELECT 1 FROM {table} WHERE kind = ? AND catalog_id = ? AND (reporter_id = ? OR reporter_fp = ?)",
+                (kind, catalog_id, reporter_id, reporter_fp))
+            if cursor.fetchone():
+                return False
         cursor.execute(
-            "INSERT OR IGNORE INTO catalog_reports (kind, catalog_id, reporter_id, reason, created_at) VALUES (?, ?, ?, ?, ?)",
-            (kind, catalog_id, reporter_id, reason, time.time()),
+            "INSERT INTO catalog_reports (kind, catalog_id, reporter_id, reason, created_at, reporter_fp) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (kind, catalog_id, reporter_id, reason, time.time(), reporter_fp),
         )
-        return cursor.rowcount > 0
+        return True
 
 
 def get_catalog_reports(kind: str, catalog_id: int) -> list[dict]:
@@ -1838,10 +1898,20 @@ def get_catalog_reports(kind: str, catalog_id: int) -> list[dict]:
         return [dict(r) for r in cursor.fetchall()]
 
 
-def clear_catalog_reports(kind: str, catalog_id: int):
+def dismiss_catalog_reports(kind: str, catalog_id: int):
+    """The admin keeps the entry: its reports are moved aside."""
     with _writer_transaction() as conn:
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM catalog_reports WHERE kind = ? AND catalog_id = ?", (kind, catalog_id))
+        conn.execute("INSERT OR IGNORE INTO catalog_reports_dismissed (kind, catalog_id, reporter_id, reporter_fp) "
+                     "SELECT kind, catalog_id, reporter_id, reporter_fp FROM catalog_reports "
+                     "WHERE kind = ? AND catalog_id = ?", (kind, catalog_id))
+        conn.execute("DELETE FROM catalog_reports WHERE kind = ? AND catalog_id = ?", (kind, catalog_id))
+
+
+def clear_catalog_reports(kind: str, catalog_id: int):
+    """The entry is rejected: nothing about its reports is kept (its number may be used again)."""
+    with _writer_transaction() as conn:
+        for table in ("catalog_reports", "catalog_reports_dismissed"):
+            conn.execute(f"DELETE FROM {table} WHERE kind = ? AND catalog_id = ?", (kind, catalog_id))
 
 
 def ban_catalog_submitter(addr: str, contact_id: int = None, reason: str = None):
@@ -2620,6 +2690,14 @@ def mark_notified_away(away_user_id: int, recipient_id: int, away_updated_at: fl
         )
 
 
+def get_away_notified(recipient_id: int) -> set[tuple[int, float]]:
+    """{(away user id, away status time)} this recipient was told about already."""
+    with _reader_connection() as conn:
+        rows = conn.execute("SELECT away_user_id, away_updated_at FROM away_notifications WHERE recipient_id = ?",
+                            (recipient_id,)).fetchall()
+    return {(r[0], r[1]) for r in rows}
+
+
 def get_notified_recipients(away_user_id: int) -> list[int]:
     """Get all recipient IDs who were notified about this user's away status."""
     with _reader_connection() as conn:
@@ -2682,15 +2760,45 @@ def add_ap_follower(actor_token: str, follower_actor_id: str,
 
 
 def count_ap_followers_of_host(actor_token: str, host: str) -> int:
-    """Followers of a channel whose actor lives on `host` (the cap against one host filling a channel)."""
+    """Followers of a channel whose actor lives on `host` or below it, on any port (the cap against one
+    owner of a domain filling a channel)."""
     host = (host or "").lower()
     esc = host.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     with _reader_connection() as conn:
         row = conn.execute(
-            "SELECT COUNT(*) FROM ap_followers WHERE actor_token = ? AND "
-            "(lower(follower_actor_id) LIKE ? ESCAPE '\\' OR lower(follower_actor_id) LIKE ? ESCAPE '\\')",
-            (actor_token, f"https://{esc}/%", f"http://{esc}/%")).fetchone()
+            "WITH f AS (SELECT substr(lower(follower_actor_id), instr(follower_actor_id, '://') + 3) AS rest "
+            "           FROM ap_followers WHERE actor_token = ?), "
+            "     h AS (SELECT substr(rest, 1, instr(rest || '/', '/') - 1) AS netloc FROM f) "
+            "SELECT COUNT(*) FROM h WHERE netloc = ? OR netloc LIKE ? ESCAPE '\\' OR netloc LIKE ? ESCAPE '\\' "
+            "OR netloc LIKE ? ESCAPE '\\'",
+            (actor_token, host, f"%.{esc}", f"{esc}:%", f"%.{esc}:%")).fetchone()
         return row[0]
+
+
+def _drop_foreign_ap_inboxes(conn):
+    """Followers stored before 2.61.0 with an inbox on another host than their actor: they were never sent
+    an Accept, and posts must not go there. Runs once."""
+    from urllib.parse import urlparse
+
+    def netloc(url):
+        try:
+            return urlparse(url or "").netloc.lower()
+        except ValueError:
+            return ""
+
+    drop, unshare = [], []
+    for rowid, actor, inbox, shared in conn.execute(
+            "SELECT rowid, follower_actor_id, follower_inbox, follower_shared_inbox FROM ap_followers").fetchall():
+        own = netloc(actor)
+        if netloc(inbox) != own:
+            drop.append((rowid,))
+        elif shared and netloc(shared) != own:
+            unshare.append((rowid,))
+    conn.executemany("DELETE FROM ap_followers WHERE rowid = ?", drop)
+    conn.executemany("UPDATE ap_followers SET follower_shared_inbox = NULL WHERE rowid = ?", unshare)
+    if drop or unshare:
+        logging.getLogger("bouncer_bot").info(
+            f"ActivityPub: removed {len(drop)} follower(s) and {len(unshare)} shared inbox(es) on foreign hosts")
 
 
 def has_ap_follower(actor_token: str, follower_actor_id: str) -> bool:

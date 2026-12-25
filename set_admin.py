@@ -12,21 +12,26 @@ def main():
     print("\nLeave blank to keep current value, type 'clear' to remove.")
     
     new_email = input("New Admin Email: ").strip()
-    if new_email:
-        if new_email.lower() == 'clear':
-            database.set_config("admin_dc_email", "")
-        else:
-            database.set_config("admin_dc_email", new_email)
-            
     new_fp = input("New Admin Fingerprint (e.g. 5A3B...): ").strip()
+
+    email = current_email or ""
+    if new_email:
+        email = "" if new_email.lower() == 'clear' else new_email
+    fp = current_fp or ""
     if new_fp:
-        if new_fp.lower() == 'clear':
-            database.set_admin_fingerprint("")
-        else:
-            # clean up spaces/colons just in case
-            cleaned_fp = new_fp.upper().replace(" ", "").replace(":", "")
-            database.set_admin_fingerprint(cleaned_fp)
-            
+        # clean up spaces/colons just in case
+        fp = "" if new_fp.lower() == 'clear' else new_fp.upper().replace(" ", "").replace(":", "")
+
+    # An address can be claimed by somebody else's key; only the fingerprint says who the admin is
+    if email and not fp:
+        print("\n❌ Not saved: an admin needs a key fingerprint too. In Delta Chat open your profile's "
+              "encryption info, or clear both and send /initadmin to the bot.")
+        sys.exit(1)
+
+    if new_email:
+        database.set_config("admin_dc_email", email)
+    if new_fp:
+        database.set_admin_fingerprint(fp)
     print("\n✅ Admin configuration updated successfully.")
     
 if __name__ == "__main__":

@@ -241,6 +241,7 @@ def join_requests(requests=20):
         for chat_id in core.chats:
             database.set_chat_monitored_since(chat_id, now)
         target = 1000 + 281
+        core.chats[900] = {"type": "Single", "members": [5000], "name": "direct"}
         database.add_catalog_chat(target, "Private", "d", 20)
         database.update_catalog_chat_privacy(target, 1)
         item = database.get_catalog_chat_by_chat_id(target)

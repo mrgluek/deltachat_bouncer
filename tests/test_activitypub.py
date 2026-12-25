@@ -120,6 +120,9 @@ class TestActivityPub(unittest.TestCase):
         database.init_db()
         state.CHANNEL_MEDIA_DIR = "test_media_dir"
         state.index_page_html_cache = None
+        psl = patch.object(state, "_whois_psl", (time.time(), {"social", "example"}))  # no download
+        psl.start()
+        self.addCleanup(psl.stop)
         if os.path.exists(state.CHANNEL_MEDIA_DIR):
             shutil.rmtree(state.CHANNEL_MEDIA_DIR, ignore_errors=True)
 
@@ -652,6 +655,7 @@ class TestActivityPub(unittest.TestCase):
             mock_resolve.return_value = (remote_pub, {"id": remote_actor_id})
             mock_fetch.return_value = {
                 "id": remote_actor_id,
+                "publicKey": {"id": remote_key_id, "publicKeyPem": remote_pub},
                 "inbox": "https://remote.social/users/carol/inbox",
                 "endpoints": {"sharedInbox": "https://remote.social/inbox"}
             }
@@ -682,6 +686,7 @@ class TestActivityPub(unittest.TestCase):
             mock_resolve.return_value = (remote_pub, {"id": remote_actor_id})
             mock_fetch.return_value = {
                 "id": remote_actor_id,
+                "publicKey": {"id": remote_key_id, "publicKeyPem": remote_pub},
                 "inbox": "https://remote.social/users/carol/inbox",
                 "endpoints": {"sharedInbox": "https://remote.social/inbox"}
             }
@@ -710,8 +715,11 @@ class TestActivityPub(unittest.TestCase):
         req_undo.method = "POST"
         req_undo.read = AsyncMock(return_value=undo_bytes)
 
-        with patch("activitypub.resolve_public_key", new_callable=AsyncMock) as mock_resolve:
+        with patch("activitypub.resolve_public_key", new_callable=AsyncMock) as mock_resolve, \
+             patch("activitypub.fetch_remote_actor", new_callable=AsyncMock) as mock_fetch:
             mock_resolve.return_value = (remote_pub, {"id": remote_actor_id})
+            mock_fetch.return_value = {"id": remote_actor_id,
+                                       "publicKey": {"id": remote_key_id, "publicKeyPem": remote_pub}}
             resp = asyncio.run(pw_ap_routes.handle_ap_inbox(req_undo))
             self.assertEqual(resp.status, 202)
             self.assertEqual(database.get_ap_followers_count(token), 0)
@@ -1177,7 +1185,7 @@ class TestActivityPub(unittest.TestCase):
                 requests.append((request.host, request.path))
                 if request.path == '/redirect':
                     raise web.HTTPFound('/internal')
-                return web.json_response({'id': 'https://actor.test/actor'})
+                return web.json_response({'id': 'https://actor.test/actor'}, content_type='application/activity+json')
             app = web.Application()
             app.router.add_get('/{name}', handler)
             runner = web.AppRunner(app)
@@ -1226,7 +1234,8 @@ class TestActivityPub(unittest.TestCase):
                 active -= 1
             activitypub._fetch_semaphore = None
             with patch('activitypub._fetch_remote_actor', side_effect=fetch):
-                tasks = [asyncio.create_task(activitypub.fetch_remote_actor('https://actor.test')) for _ in range(12)]
+                tasks = [asyncio.create_task(activitypub.fetch_remote_actor(f'https://actor{i}.test'))
+                         for i in range(12)]
                 await asyncio.sleep(0)
                 self.assertEqual(maximum, 8)
                 gate.set()

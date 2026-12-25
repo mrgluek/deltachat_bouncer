@@ -9,6 +9,9 @@ cd "$(dirname "$0")"
 # A tag that was moved on the remote makes the fetch fail ("would clobber
 # existing tag"): released versions do not change, so check before deleting
 # the local tag.
+# Optional, also in .env.local: UPDATE_ALLOWED_SIGNERS=/path/to/allowed_signers (a git "allowed signers"
+# file kept outside this checkout). Then only a release tag, or a branch commit, signed with one of those
+# SSH keys is deployed.
 # .deployed holds the commit of the last build that succeeded: a failed build is
 # tried again by the next run, although the checkout is already on that commit.
 
@@ -82,7 +85,25 @@ if [ "$1" = "-f" ] || [ "$1" = "--force" ]; then
     FORCE=true
 fi
 
+verify_target() {
+    local signers=$UPDATE_ALLOWED_SIGNERS kind=commit
+    [ -f "$signers" ] || fail "UPDATE_ALLOWED_SIGNERS=$signers: no such file."
+    case "$TARGET" in refs/tags/*) kind=tag ;; esac
+    git cat-file "$kind" "$TARGET" | grep -e '-----BEGIN SSH SIGNATURE-----' >/dev/null \
+        || fail "$WHAT is not signed with an SSH key, not deploying it."
+    git -c gpg.ssh.allowedSignersFile="$signers" "verify-$kind" "$TARGET" \
+        || fail "$WHAT has no signature from an allowed key, not deploying it."
+    if [ "$kind" = tag ]; then
+        # An old signed tag object under a new name would roll the node back
+        [ "$(git cat-file tag "$TARGET" | sed -n '/^tag /{s/^tag //p;q;}')" = "${TARGET#refs/tags/}" ] \
+            || fail "$WHAT points to a tag signed under another name, not deploying it."
+    fi
+}
+
 if [ "$LOCAL" != "$REMOTE" ] || [ "$DEPLOYED" != "$REMOTE" ] || [ "$FORCE" = true ]; then
+    if [ -n "$UPDATE_ALLOWED_SIGNERS" ]; then
+        verify_target
+    fi
     if [ "$FORCE" = true ]; then
         echo "🔄 Force update requested."
     fi
