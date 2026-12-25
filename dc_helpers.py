@@ -53,12 +53,19 @@ def safe_error_text(text, limit: int = 300) -> str:
 
 def sender_key(bot, accid, contact_id) -> str:
     """What limits are counted by: the contact's key fingerprint (one person can have several contacts),
-    the contact id only when the core shows no key. The fingerprint is cached for an hour."""
+    the contact id only when the core shows no key. The fingerprint is cached for an hour, a missing one for
+    _NO_KEY_CACHE_SECONDS: this is asked before the limit, for every command."""
+    cache_key = (accid, contact_id)
+    if _cache_get(_no_key_cache, cache_key, bot.rpc, _NO_KEY_CACHE_SECONDS):
+        return f"id:{contact_id}"
     try:
         fp = _get_contact_fingerprint(bot, accid, contact_id)
     except Exception:
         fp = None
-    return fp if isinstance(fp, str) and fp else f"id:{contact_id}"
+    if isinstance(fp, str) and fp:
+        return fp
+    _cache_put(_no_key_cache, cache_key, bot.rpc, True)
+    return f"id:{contact_id}"
 
 
 def is_current_member(bot, accid, chat_id, contact_id) -> bool:
@@ -153,6 +160,7 @@ def clear_read_caches():
         _enc_info_cache.clear()
         _membership_cache.clear()
         _fp_cache.clear()
+        _no_key_cache.clear()
 
 
 def _cache_get(cache, key, rpc, ttl):
@@ -528,6 +536,8 @@ def _get_contact_age_indicator(contact_id: int, is_multi_chat: bool = False) -> 
 # ── Admin helpers ──
 
 _fp_cache: dict = {}
+_no_key_cache: dict = {}  # (accid, contact id) without a key, for sender_key() only
+_NO_KEY_CACHE_SECONDS = 60
 _FP_CACHE_SECONDS = 3600
 
 

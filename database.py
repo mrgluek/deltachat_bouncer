@@ -825,9 +825,21 @@ def init_db():
         report_cols = {r[1] for r in cursor.execute("PRAGMA table_info(catalog_reports)")}
         if "reporter_fp" not in report_cols:
             cursor.execute("ALTER TABLE catalog_reports ADD COLUMN reporter_fp TEXT")
-        # 1 = the admin kept the entry: the report no longer counts, and its reporter cannot report it again
-        if "dismissed" not in report_cols:
-            cursor.execute("ALTER TABLE catalog_reports ADD COLUMN dismissed INTEGER DEFAULT 0")
+        # Reports the admin answered by keeping the entry: they count no more, and their reporters cannot report
+        # it again. A table of their own, so that a version before 2.61.0 does not count them after a rollback.
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS catalog_reports_dismissed (
+                kind TEXT,
+                catalog_id INTEGER,
+                reporter_id INTEGER,
+                reporter_fp TEXT,
+                PRIMARY KEY (kind, catalog_id, reporter_id)
+            )
+        ''')
+        # NULL = no hold. Else the channel was removed and submitted again and waits for approval: the value is
+        # its web mirroring switch from before
+        if "held_web_enabled" not in {r[1] for r in cursor.execute("PRAGMA table_info(catalog_channels)")}:
+            cursor.execute("ALTER TABLE catalog_channels ADD COLUMN held_web_enabled INTEGER")
         # 1 = hidden after reports. Unlike a new submission waiting for review, a channel without web
         # mirroring stays off the web while it is hidden.
         if "reported_hidden" not in {r[1] for r in cursor.execute("PRAGMA table_info(catalog_channels)")}:
@@ -1515,7 +1527,10 @@ def get_or_create_channel_token(chat_id: int) -> str:
                 continue
 
 
-def add_catalog_channel(chat_id: int, name: str, description: str, member_count: int, invite_link: str, token: str = None, is_public: int = 1) -> str:
+def add_catalog_channel(chat_id: int, name: str, description: str, member_count: int, invite_link: str, token: str = None, is_public: int = 1,
+                        hold_address: bool = False) -> str:
+    """hold_address: a user submits a removed channel again. It keeps its web address, keys and followers,
+    and the address serves nothing until the bot admin approves (held_web_enabled keeps the old switch)."""
     with _writer_transaction() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT token FROM catalog_channels WHERE chat_id = ?", (chat_id,))
@@ -1550,9 +1565,12 @@ def add_catalog_channel(chat_id: int, name: str, description: str, member_count:
                 submitted_by=CASE WHEN catalog_channels.is_deleted = 1 THEN NULL ELSE catalog_channels.submitted_by END,
                 is_group=CASE WHEN catalog_channels.is_deleted = 1 THEN 0 ELSE catalog_channels.is_group END,
                 reported_hidden=CASE WHEN catalog_channels.is_deleted = 1 THEN 0 ELSE catalog_channels.reported_hidden END,
+                held_web_enabled=CASE WHEN catalog_channels.is_deleted = 0 THEN catalog_channels.held_web_enabled
+                                      WHEN ? THEN COALESCE(catalog_channels.web_enabled, 1) END,
                 is_deleted=0,
                 deleted_at=NULL
-        ''', (chat_id, name, description, member_count, invite_link, token, 1 if is_public else 0))
+        ''', (chat_id, name, description, member_count, invite_link, token, 1 if is_public else 0,
+              1 if hold_address else 0))
         return token
 
 
@@ -1616,12 +1634,23 @@ def remove_catalog_channel(chat_id: int) -> bool:
     """Soft-delete channel so web preview shows a graceful removal notice."""
     with _writer_transaction() as conn:
         cursor = conn.execute(
-            "UPDATE catalog_channels SET is_deleted = 1, deleted_at = ? WHERE chat_id = ?",
+            "UPDATE catalog_channels SET is_deleted = 1, deleted_at = ?, "
+            "web_enabled = COALESCE(held_web_enabled, web_enabled), held_web_enabled = NULL WHERE chat_id = ?",
             (time.time(), chat_id)
         )
         removed = cursor.rowcount > 0
         _remove_channel_media(conn, chat_id)
         return removed
+
+
+def restore_removed_channel(chat_id: int):
+    """A rejected resubmission: the entry is the removed one again, with its web address as it was."""
+    with _writer_transaction() as conn:
+        conn.execute(
+            "UPDATE catalog_channels SET is_deleted = 1, deleted_at = ?, status = 'approved', is_public = 0, "
+            "submitted_by = NULL, web_enabled = COALESCE(held_web_enabled, web_enabled), held_web_enabled = NULL "
+            "WHERE chat_id = ?", (time.time(), chat_id))
+        _remove_channel_media(conn, chat_id)
 
 
 def hard_remove_catalog_channel(chat_id: int) -> bool:
@@ -1643,7 +1672,7 @@ def get_all_catalog_channels(include_deleted: bool = False, public_only: bool = 
     if public_only:
         where.append("is_public = 1")
     if web_only:
-        where.append("COALESCE(web_enabled, 1) = 1")
+        where.append("COALESCE(web_enabled, 1) = 1 AND held_web_enabled IS NULL")
     sql = "SELECT * FROM catalog_channels"
     if where:
         sql += " WHERE " + " AND ".join(where)
@@ -1699,6 +1728,8 @@ def channel_web_visible(channel: dict | None) -> bool:
     """
     if not channel:
         return False
+    if channel.get("held_web_enabled") is not None:  # submitted again after its removal, not approved yet
+        return False
     if channel.get("web_enabled", 1) in (None, 1):
         return True
     return channel.get("status") == "pending" and not channel.get("is_group") and not channel.get("reported_hidden")
@@ -1752,29 +1783,15 @@ def set_catalog_channel_submission(chat_id: int, submitter_id: int, web_enabled:
 
 def set_catalog_channel_status(catalog_id: int, status: str, reported: bool = False) -> bool:
     """approved -> listed (is_public = 1); pending -> hidden until review. reported: hidden after reports."""
+    approved = 1 if status == "approved" else 0
     with _writer_transaction() as conn:
         cursor = conn.cursor()
         cursor.execute(
-            "UPDATE catalog_channels SET status = ?, is_public = ?, reported_hidden = ? WHERE id = ?",
-            (status, 1 if status == "approved" else 0, 1 if reported else 0, catalog_id),
+            "UPDATE catalog_channels SET status = ?, is_public = ?, reported_hidden = ?, "
+            "held_web_enabled = CASE WHEN ? THEN NULL ELSE held_web_enabled END WHERE id = ?",
+            (status, approved, 1 if reported else 0, approved, catalog_id),
         )
         return cursor.rowcount > 0
-
-
-def rotate_channel_token(chat_id: int) -> str:
-    """A new web address for the channel: the old one, and what belonged to it (Fediverse keys and
-    followers), is gone. Returns the new token."""
-    with _writer_transaction() as conn:
-        row = conn.execute("SELECT token FROM catalog_channels WHERE chat_id = ?", (chat_id,)).fetchone()
-        while True:
-            token = generate_channel_token()
-            if not conn.execute("SELECT 1 FROM catalog_channels WHERE token = ?", (token,)).fetchone():
-                break
-        conn.execute("UPDATE catalog_channels SET token = ? WHERE chat_id = ?", (token, chat_id))
-        if row and row[0]:
-            conn.execute("DELETE FROM ap_followers WHERE actor_token = ?", (row[0],))
-            conn.execute("DELETE FROM ap_actor_keys WHERE token = ?", (row[0],))
-    return token
 
 
 def set_catalog_channel_web(catalog_id: int, web_enabled: bool) -> bool:
@@ -1856,38 +1873,45 @@ def add_catalog_report(kind: str, catalog_id: int, reporter_id: int, reason: str
     """False if this reporter (contact, or key fingerprint) already reported the entry."""
     with _writer_transaction() as conn:
         cursor = conn.cursor()
+        for table in ("catalog_reports", "catalog_reports_dismissed"):
+            cursor.execute(
+                f"SELECT 1 FROM {table} WHERE kind = ? AND catalog_id = ? AND (reporter_id = ? OR reporter_fp = ?)",
+                (kind, catalog_id, reporter_id, reporter_fp))
+            if cursor.fetchone():
+                return False
         cursor.execute(
-            "INSERT OR IGNORE INTO catalog_reports (kind, catalog_id, reporter_id, reason, created_at, reporter_fp) "
-            "SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM catalog_reports WHERE kind = ? AND "
-            "catalog_id = ? AND reporter_fp = ?)",
-            (kind, catalog_id, reporter_id, reason, time.time(), reporter_fp, kind, catalog_id, reporter_fp),
+            "INSERT INTO catalog_reports (kind, catalog_id, reporter_id, reason, created_at, reporter_fp) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (kind, catalog_id, reporter_id, reason, time.time(), reporter_fp),
         )
-        return cursor.rowcount > 0
+        return True
 
 
 def get_catalog_reports(kind: str, catalog_id: int) -> list[dict]:
-    """The reports that count: not those the admin already answered by keeping the entry."""
     with _reader_connection() as conn:
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT * FROM catalog_reports WHERE kind = ? AND catalog_id = ? AND COALESCE(dismissed, 0) = 0 "
-            "ORDER BY created_at ASC",
+            "SELECT * FROM catalog_reports WHERE kind = ? AND catalog_id = ? ORDER BY created_at ASC",
             (kind, catalog_id),
         )
         return [dict(r) for r in cursor.fetchall()]
 
 
 def dismiss_catalog_reports(kind: str, catalog_id: int):
+    """The admin keeps the entry: its reports are moved aside."""
     with _writer_transaction() as conn:
-        conn.execute("UPDATE catalog_reports SET dismissed = 1, reason = NULL WHERE kind = ? AND catalog_id = ?",
-                     (kind, catalog_id))
+        conn.execute("INSERT OR IGNORE INTO catalog_reports_dismissed (kind, catalog_id, reporter_id, reporter_fp) "
+                     "SELECT kind, catalog_id, reporter_id, reporter_fp FROM catalog_reports "
+                     "WHERE kind = ? AND catalog_id = ?", (kind, catalog_id))
+        conn.execute("DELETE FROM catalog_reports WHERE kind = ? AND catalog_id = ?", (kind, catalog_id))
 
 
 def clear_catalog_reports(kind: str, catalog_id: int):
+    """The entry is rejected: nothing about its reports is kept (its number may be used again)."""
     with _writer_transaction() as conn:
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM catalog_reports WHERE kind = ? AND catalog_id = ?", (kind, catalog_id))
+        for table in ("catalog_reports", "catalog_reports_dismissed"):
+            conn.execute(f"DELETE FROM {table} WHERE kind = ? AND catalog_id = ?", (kind, catalog_id))
 
 
 def ban_catalog_submitter(addr: str, contact_id: int = None, reason: str = None):

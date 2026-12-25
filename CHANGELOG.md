@@ -4,17 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [2.61.0] - 2026-12-25
 
-No `.env` change is needed. The database gets three new columns and is cleaned once of Fediverse followers whose inbox is not on their own server (they were never sent an Accept).
+Nothing breaks without a `.env` change. Per-client web rate limits behind a reverse proxy **in a container** need one: `WEB_TRUSTED_PROXIES` (see README, "Behind a reverse proxy"). The database gets three new columns and one new table, and is cleaned once of Fediverse followers whose inbox is not on their own server (they were never sent an Accept).
 
 ### Changed
 - **Core pin raised from `deltachat-rpc-server` / `deltachat-rpc-client` 2.71.0 to 2.73.0** (pin only; `deltachat2` 0.10.0 stays). Core 2.73 migrates the account database (two columns added); a rollback to 2.71 works on the migrated directory. Back up the account directory first.
 - **Commands in a group count only from a current member**, under their own name (the admin is exempt). The commands that carry a number (`/chat12`, `/approve3`, `/contact7`, report commands) are inside the per-sender limit like the others, and the limit is counted by key fingerprint.
+- **Commands relayed by bridge bots are ignored:** from an account marked as a bot, as before, and now also in a group when the message is sent under another name than the account's own.
 - **`/me` and `/away`** are one line (300 and 200 characters) without tappable commands; `/me` has a 5 s cooldown per chat. Away notices: one per away user an hour, at most 10 an hour to one person.
 - **`/private on`** withdraws the invite link the bot handed out before. A used single-use link is withdrawn also when the joiner is removed.
-- **`/dchanneladd` by a user** is refused for a chat the bot is already in; rejecting an entry never makes the bot leave a chat it moderates.
-- **Catalog:** a channel without web mirroring stays off the web while it is hidden after reports; a removed channel that is submitted again gets a new web address; a report stays answered when the admin keeps the entry; 5 reports a day per person; other people's text in admin notices is one line without tappable commands.
+- **`/dchanneladd` by a user** is refused for a group the bot is already in (a broadcast channel it only follows can be submitted); rejecting an entry never makes the bot leave a chat it moderates.
+- **Catalog:** a channel without web mirroring stays off the web while it is hidden after reports; a removed channel that is submitted again always waits for the admin, and its web address serves nothing until approval (address, keys and followers are kept); a report stays answered when the admin keeps the entry; 5 reports a day per person; other people's text in admin notices is one line without tappable commands.
 - **Fediverse:** a follower's inbox and shared inbox must be on its own server; the per-host cap counts the registered domain; a signing key must be listed by the actor; actor documents must be served as ActivityPub; one signature format per request; only a Delete of the actor removes its follows; a host that stops answering is left alone for 30 s and holds at most 2 fetches at a time; the retry of a fetch is signed by a public channel only.
-- **Web:** behind the port published by `docker-compose.yml`, rate limits are per client again (`WEB_TRUST_DOCKER_GATEWAY`, on in compose). IPv6 clients are counted by /64. The MTA-STS fetch of `/dns` has one 10 s deadline.
+- **Web:** with a reverse proxy on the host, in front of the port published by `docker-compose.yml`, rate limits are per client (`WEB_TRUST_DOCKER_GATEWAY`, on in compose). This does not cover a proxy in a container on the bot's network: there all clients share one limit until its address is in `WEB_TRUSTED_PROXIES`. IPv6 clients are counted by /64. The MTA-STS fetch of `/dns` has one 10 s deadline.
 - **Limits:** at most 2 pictures are decoded at once; `/play` takes files up to 100 MB; error texts from relays are one line without links or commands.
 
 ### Deployment
@@ -22,6 +23,8 @@ No `.env` change is needed. The database gets three new columns and is cleaned o
 - `docker-compose.yml`: `no-new-privileges`, unused capabilities dropped. Log files are kept out of the image.
 - `set_admin.py` saves an admin only with a key fingerprint.
 - Release notification workflow: values are passed through the environment.
+- The example `Caddyfile` removes `X-Ingress-Path` from client requests.
+- After a rollback to 2.60.2, reports the admin answered stay answered. Channels waiting for review or hidden after reports are served as 2.60.2 served them, including a removed channel submitted again and not yet approved.
 
 ### Added (off by default)
 - `INITADMIN_TOKEN`: `/initadmin` must be sent with this code.

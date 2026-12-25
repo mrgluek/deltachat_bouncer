@@ -357,10 +357,9 @@ def _channel_submission_worker(bot, accid, reply_chat_id, submitter_id, submitte
 
         # A chat the bot is a member of already (a group it moderates, say) is not a submission: filed as
         # one, rejecting it would make the bot leave that chat. A new join is not a member yet here, or is
-        # not in the list of before. A removed broadcast channel is the exception: the bot only follows it.
-        removed = database.get_catalog_channel_by_chat_id(joined_chat_id, include_deleted=True)
-        removed = removed if removed and removed.get("is_deleted") else None
-        followed_only = bool(removed) and not removed.get("is_group") and str(chat_type) != "Group"
+        # not in the list of before. A broadcast channel of somebody else is the exception: the bot only
+        # follows it (after a removed or an interrupted submission), so leaving it takes nothing away.
+        followed_only = str(chat_type) == "InBroadcast"
         if database.get_catalog_chat_by_chat_id(joined_chat_id) or (
                 not followed_only and joined_chat_id in chats_before
                 and channels._self_in_chat(bot, accid, joined_chat_id)):
@@ -380,11 +379,12 @@ def _channel_submission_worker(bot, accid, reply_chat_id, submitter_id, submitte
 
         joined = channels._wait_for_join(bot, accid, joined_chat_id, channels.JOIN_QUICK_WAIT, 1.0)
         description = channels._channel_description(bot, accid, joined_chat_id, chat_type)
-        if removed:
-            # A removed entry submitted again: its old, published address must not serve it before the review
-            database.rotate_channel_token(joined_chat_id)
-            web.routes.invalidate_channel_cache(chat_id=joined_chat_id, token=removed.get("token"))
-        token = database.add_catalog_channel(joined_chat_id, c_name, description, 0, url, is_public=0)
+        # A removed entry submitted again waits for the admin, whoever sends it: nothing is served at its
+        # address before that, and its followers stay
+        previous = database.get_catalog_channel_by_chat_id(joined_chat_id, include_deleted=True)
+        removed = bool(previous and previous.get("is_deleted"))
+        token = database.add_catalog_channel(joined_chat_id, c_name, description, 0, url, is_public=0,
+                                             hold_address=removed)
         # A group is mirrored to the web only when the bot admin turns it on (/dchannelweb<ID>on), whoever
         # sent the link: one member's link is not the group's consent. Nothing is read from it before that.
         is_group = is_group or str(chat_type) == "Group"
@@ -393,6 +393,8 @@ def _channel_submission_worker(bot, accid, reply_chat_id, submitter_id, submitte
         database.set_catalog_channel_is_group(joined_chat_id, is_group)
         item = database.get_catalog_channel_by_chat_id(joined_chat_id)
         database.log_catalog_submission(KIND_CHANNEL, item["id"], joined_chat_id, submitter_id, addr, c_name)
+        if removed:
+            web.routes.invalidate_channel_cache(chat_id=joined_chat_id, token=token)
         if joined and not is_group:
             channels._backfill_channel(bot, accid, joined_chat_id, token)
 
@@ -400,7 +402,7 @@ def _channel_submission_worker(bot, accid, reply_chat_id, submitter_id, submitte
         flags, notes = collect_red_flags([c_name, description] + [p.get("text") or "" for p in posts])
         age = contact_age_days(submitter_id)
         # A group is never auto-approved: the admin decides, and the web mirror stays off until then
-        auto = joined and not is_group and should_auto_approve(age, flags)
+        auto = joined and not is_group and not removed and should_auto_approve(age, flags)
 
         if is_group:
             owner_line = ("👥 Group: web preview, RSS and Fediverse stay OFF until you turn them on "
@@ -414,7 +416,9 @@ def _channel_submission_worker(bot, accid, reply_chat_id, submitter_id, submitte
             f"📝 {len(posts)} recent post(s) cached" if joined
             else "⏳ Join not finished: the owner's device has not answered yet, no posts to check",
         ]
-        if not is_group:
+        if removed:
+            extra.append("⏸ Removed from the catalog before: its web address stays off until you approve")
+        elif not is_group:
             extra.append(f"🌐 Review preview: {_preview_url(token)}")
         extra.append(f"🔗 {url}")
         if not web_on:
@@ -455,7 +459,10 @@ def discard_channel(bot, accid, channel: dict):
             getattr(bot.rpc, fn)(accid, chat_id)
         except Exception as e:
             config.logger.info(f"Catalog: {fn} for rejected channel {chat_id}: {e}")
-    database.hard_remove_catalog_channel(chat_id)
+    if channel.get("held_web_enabled") is None:
+        database.hard_remove_catalog_channel(chat_id)
+    else:
+        database.restore_removed_channel(chat_id)
     token = channel.get("token")
     if token and re.fullmatch(r"[A-Za-z0-9_-]+", token):
         shutil.rmtree(os.path.join(state.CHANNEL_MEDIA_DIR, token), ignore_errors=True)
@@ -527,8 +534,10 @@ def set_web(bot, accid, catalog_id, enabled: bool) -> str:
         # Mirroring starts now: the members are told in the group itself
         announce_group_mirroring(bot, accid, channel)
     if enabled:
+        held = channel.get("held_web_enabled") is not None
         return (f"🌐 Web preview, RSS and Fediverse mirroring are **on** for **{channel['name']}**: "
-                f"{_preview_url(channel.get('token'))}")
+                f"{_preview_url(channel.get('token'))}"
+                + (f"\nThe address stays off until you approve: /dchannelapprove{catalog_id}" if held else ""))
     return f"🔒 **{channel['name']}** is listed in /dchannels only, without web preview, RSS and Fediverse."
 
 

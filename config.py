@@ -109,15 +109,20 @@ def _command_allowed(bot, accid, event) -> bool:
     sender = getattr(msg, "from_id", None)
     if not isinstance(sender, int) or sender <= 9 or sender == DC_CONTACT_ID_SELF:
         return True
+    import database
     import dc_helpers  # config is imported first
+
+    key = dc_helpers.sender_key(bot, accid, sender) if command_buckets.enabled else ""
 
     def is_admin():  # asked only when a command would be refused
         try:
+            if key.startswith("id:") and database.get_admin_fingerprint():
+                return False  # no key: not the admin, and no second lookup for a flood
             return dc_helpers._is_dc_admin(bot, accid, sender)
         except Exception:
             return False
 
-    if command_buckets.enabled and not command_buckets.allow(dc_helpers.sender_key(bot, accid, sender)):
+    if command_buckets.enabled and not command_buckets.allow(key):
         if not is_admin():
             logger.debug(f"Command from contact {sender} ignored: per-sender limit")
             return False

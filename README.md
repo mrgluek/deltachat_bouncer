@@ -207,8 +207,35 @@ The bot runs for many chats on one account, so what one person or one chat can m
 - **Fediverse:** `AP_MAX_FOLLOWERS_PER_CHANNEL` (5000), `AP_MAX_FOLLOWERS_PER_HOST` (500 per channel), `AP_DELIVERY_CONCURRENCY` (10) deliveries at a time, `AP_CONNECT_TIMEOUT` (3 s), `AP_DELIVERY_TIMEOUT` (10 s), a follower is dropped after `AP_DROP_AFTER_FAILURES` (10) failed deliveries in a row that lasted `AP_DROP_AFTER_DAYS` (7) days (a pass where almost every inbox fails is our own outage and does not count), failed actor fetches are remembered `AP_FAILED_FETCH_TTL` (300 s), remote actor documents are limited to `AP_ACTOR_MAX_BYTES` (64 KB).
 - **Away and /me:** an `/away` text is one line of 200 characters, a `/me` line 300; `/me` has a 5 s cooldown per chat. One person is told about one away user at most once an hour, and gets at most 10 away notices an hour.
 - **Catalog reports:** one per key and entry (kept when the admin keeps the entry), 5 a day per person.
+- **Removed channels:** submitted again by a user, one waits for the admin; its old web address serves nothing until then.
 - **Web:** `X-Forwarded-For` and `X-Ingress-Path` are believed only from a trusted proxy (local addresses; `WEB_TRUSTED_PROXIES` adds more). With `docker-compose.yml`, `WEB_TRUST_DOCKER_GATEWAY` (1) also counts rate limits per `X-Forwarded-For` address for requests from the Docker gateway, all of them together at most 10 times one client's limit. `/api/v1/instance` shows no contact address unless `INSTANCE_CONTACT_EMAIL` is set. A channel without a picture is not asked for one again for `AVATAR_MISS_CACHE_SECONDS` (3600).
 - **Measuring:** `python3 scripts/measure_audit_load.py` prints RPC calls, database connections and CPU of these paths on generated data of production size (282 chats, 40 relays, groups of 300 members, 1,000 followers); `tests/test_audit_load.py` asserts a bound on each.
+
+## Behind a reverse proxy
+
+Web rate limits are per client only if the bot knows which requests come from your reverse proxy.
+
+- **Proxy on the host** (the repository's `Caddyfile`, in front of the port `docker-compose.yml` publishes on `127.0.0.1`): nothing to set.
+- **Proxy in a container** on the same Docker network as the bot: its requests come from its own address, so until that address is trusted all clients share one limit.
+  1. Give the proxy a fixed address on that network. The network needs a fixed subnet:
+
+     ```yaml
+     # where the shared network and the proxy are defined
+     services:
+       caddy:
+         networks:
+           web:
+             ipv4_address: 172.30.0.2
+     networks:
+       web:
+         ipam:
+           config:
+             - subnet: 172.30.0.0/24
+     ```
+  2. Set `WEB_TRUSTED_PROXIES=172.30.0.2` in the bot's `.env` (exact addresses, not ranges) and recreate the container.
+  3. The proxy must **replace** `X-Forwarded-For` with the client's address (Caddy does by default) and **remove** `X-Ingress-Path` (in Caddy: `request_header -X-Ingress-Path`): the bot believes both from a trusted proxy.
+
+The bot logs a warning once when it ignores `X-Forwarded-For` from an address it does not trust.
 
 ## Echo Call Settings
 

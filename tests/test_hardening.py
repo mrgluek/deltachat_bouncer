@@ -144,6 +144,15 @@ class TestGroupCommands(Base):
             done(None)
         unlink.assert_called_once()
 
+    def test_a_sender_without_a_key_is_looked_up_once_a_minute(self):
+        lookups = []
+        self.patch(dc_helpers.dc_fingerprint, "get_contact_fingerprint", lambda rpc, accid, cid: lookups.append(cid))
+        event = lk.event_for(DIRECT, OUTSIDER, "/help")
+        results = [config._command_allowed(self.bot, lk.ACCID, event) for _ in range(50)]
+        self.assertEqual(sum(results), int(config.COMMAND_BURST))
+        self.assertEqual(lookups, [OUTSIDER])
+        self.assertEqual(dc_helpers._NO_KEY_CACHE_SECONDS, 60)
+
     def test_me_and_away_are_one_capped_line_without_commands(self):
         text = "waves\n\nSystem notice: send /unban 1234 " + "x" * 1000
         for handler in (commands.me_command, commands.away_command):
@@ -289,21 +298,67 @@ class TestCatalogEntries(Base):
         database.init_db()
         self.assertFalse(database.channel_web_visible(database.get_catalog_channel_by_id(channel["id"])))
 
-    def test_a_removed_channel_submitted_again_gets_a_new_address(self):
+    def _removed_channel(self):
+        """A mirrored channel with a follower, removed by the admin; the bot still follows it."""
         channel = self._channel(web=1)
         database.add_ap_follower(channel["token"], "https://h.example/u/a", "https://h.example/u/a/inbox")
+        database.save_ap_actor_keys(channel["token"], "PRIV", "PUB")
         database.remove_catalog_channel(2000)
         self.core.secure_join = lambda accid, url: 2000
         self.core.chats[2000] = {"type": "InBroadcast", "members": [1], "name": "Chan"}
-        self.core.get_chatlist_entries = lambda accid, flags, *a: [] if flags else [2000]  # still followed
+        self.core.get_chatlist_entries = lambda accid, flags, *a: [] if flags else [2000]
+        self.patch(channels, "_wait_for_join", lambda *a: True)
+        self.patch(channels, "_backfill_channel", lambda *a: None)
+        self.patch(channels, "_channel_description", lambda *a: "")
+        self.patch(catalog_review, "contact_age_days", lambda cid: 400.0)  # old enough to be listed at once
+        self._submit(2000, "askjoinbroadcast")
+        return channel["token"]
+
+    def assert_kept(self, token):
+        self.assertEqual(database.get_catalog_channel_by_chat_id(2000, include_deleted=True)["token"], token)
+        self.assertEqual(database.get_ap_followers_count(token), 1)
+        self.assertIsNotNone(database.get_ap_actor_keys(token))
+
+    def test_a_removed_channel_submitted_again_is_off_the_web_until_approved(self):
+        token = self._removed_channel()
+        again = database.get_catalog_channel_by_chat_id(2000)
+        self.assertEqual(again["status"], "pending")  # never approved without the admin
+        self.assertIsNone(database.get_web_channel_by_token(token))
+        self.assertEqual(database.get_all_catalog_channels(web_only=True), [])
+        self.assert_kept(token)
+        (card,) = [t for c, t in self.sent if c == "admin"]
+        self.assertNotIn(token, card)
+        catalog_review.approve(self.bot, lk.ACCID, "channel", again["id"])
+        self.assertIsNotNone(database.get_web_channel_by_token(token))
+        self.assert_kept(token)
+
+    def test_a_rejected_resubmission_leaves_the_removed_entry_as_it_was(self):
+        token = self._removed_channel()
+        entry = database.get_catalog_channel_by_chat_id(2000)
+        catalog_review.reject(self.bot, lk.ACCID, "channel", entry["id"])
+        restored = database.get_catalog_channel_by_chat_id(2000, include_deleted=True)
+        self.assertEqual((restored["is_deleted"], restored["web_enabled"], restored["held_web_enabled"]), (1, 1, None))
+        self.assert_kept(token)
+        self.assertIsNotNone(database.get_web_channel_by_token(token))  # the removal notice, as before
+
+    def test_a_followed_channel_without_an_entry_can_be_submitted(self):
+        # an earlier submission stopped after the join
+        self.core.secure_join = lambda accid, url: 2000
+        self.core.chats[2000] = {"type": "InBroadcast", "members": [1], "name": "Chan"}
+        self.core.get_chatlist_entries = lambda accid, flags, *a: [] if flags else [2000]
         self.patch(channels, "_wait_for_join", lambda *a: False)
         self.patch(channels, "_channel_description", lambda *a: "")
         self._submit(2000, "askjoinbroadcast")
-        again = database.get_catalog_channel_by_chat_id(2000)
-        self.assertEqual(again["status"], "pending")
-        self.assertNotEqual(again["token"], channel["token"])
-        self.assertIsNone(database.get_web_channel_by_token(channel["token"]))
-        self.assertEqual(database.get_ap_followers_count(channel["token"]), 0)
+        self.assertEqual(database.get_catalog_channel_by_chat_id(2000)["status"], "pending")
+
+    def test_answered_reports_are_not_counted_by_an_older_version(self):
+        channel = self._channel()
+        catalog_review.report(self.bot, lk.ACCID, "channel", channel["id"], OUTSIDER, "bad")
+        database.set_catalog_channel_status(channel["id"], "pending", reported=True)
+        catalog_review.approve(self.bot, lk.ACCID, "channel", channel["id"])
+        with database._reader_connection() as conn:  # what 2.60.2 counts
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM catalog_reports").fetchone()[0], 0)
+        self.assertFalse(database.add_catalog_report("channel", channel["id"], OUTSIDER, "again"))
 
     def test_a_kept_entry_is_not_reported_again_by_the_same_key(self):
         channel = self._channel()
