@@ -37,13 +37,19 @@ GROUP, DIRECT = 1000, 900
 MEMBER, OUTSIDER, OTHER = 21, 5000, 22
 
 
+def fresh_database(case):
+    """lk.fresh_database(), with DB_PATH put back afterwards for the test modules that follow."""
+    case.addCleanup(setattr, database, "DB_PATH", database.DB_PATH)  # runs last
+    case.addCleanup(lk.fresh_database())
+
+
 class Base(unittest.TestCase):
     """A fake core with one group of 20, one private chat, and a fresh database."""
 
     members = 20
 
     def setUp(self):
-        self.addCleanup(lk.fresh_database())
+        fresh_database(self)
         database.set_admin_fingerprint(lk.ADMIN_FP)
         now = time.time()
         self.core = lk.FakeCore()
@@ -412,7 +418,7 @@ class TestSmallLimits(Base):
 
 class ApBase(unittest.TestCase):
     def setUp(self):
-        self.addCleanup(lk.fresh_database())
+        fresh_database(self)
         apk.patched(apk.FakeSession({}))  # clears the fetch caches
         database.set_config("base_url", "https://bot.example")
         database.add_catalog_channel(1, "Chan", "", 1, "https://x", token="chantoken123")
